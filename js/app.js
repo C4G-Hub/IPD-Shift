@@ -31,7 +31,7 @@
    *    ipd_boot_retry with the inline guard: after 2 only the "โหลดใหม่" button remains. init() clears the counter.
    * APP_BUILD = sw.js VERSION = the ?v= of index.html's scripts = js/api.js CLIENT_VERSION (tests/sw.test.js).
    */
-  const APP_BUILD = '3.5.1';
+  const APP_BUILD = '3.6.0';
   const BOOT_RETRY_KEY = 'ipd_boot_retry';
   // R1b: also a page of another release (its inline guard names its own build, e.g. a v2.9 index.html served from the HTTP cache
   // whose ?v=2.9.0 URLs now answer with these files): its markup is not this release's — the guard of that page takes over
@@ -2745,7 +2745,8 @@
       try { const l = fn(date, name); return Array.isArray(l) ? l : []; } catch (e) { console.error('[core] ' + id + ' failed:', e); return []; }
     };
     // R5-SPEC §3.4: + use('training.myDay') ("ฝึกงาน <Station>" of a trainee linked to my account) while the server has 'training'
-    const list = call('plan.myDay', true).concat(call('training.myDay', serverHas('training')));
+    // R7-SPEC §7.2: + use('qc.myDay') ("QC <unit> (<machine>)" of the units I am responsible for today) while the server has 'qc'
+    const list = call('plan.myDay', true).concat(call('training.myDay', serverHas('training')), call('qc.myDay', serverHas('qc')));
     return list.filter(l => l && typeof l === 'object' && typeof l.main === 'string' && l.main).slice(0, MY_PLAN_MAX).map(l => ({
       icon: typeof l.icon === 'string' && l.icon ? l.icon : 'calendar-check',
       tone: typeof l.tone === 'string' ? l.tone : 'brand',
@@ -5239,8 +5240,9 @@
   /*
    * DEVELOPER NOTE (R1a-B1, apiLevel 1) — the only surface feature files (js/feat-*.js, loaded after this file) use.
    * Load order (R3-SPEC §4.1, R5): config.js → utils.js → api.js → ui-kit.js → xlsx-lite.js → plan-engine.js →
-   * training-engine.js → app.js → plan-data.js → feat-profile.js → feat-approval.js → feat-roster.js → feat-plan-settings.js →
-   * feat-backup.js → feat-dashboard.js → feat-problems.js → feat-chat.js → feat-training.js. R5: window.TrainingEngine is NOT
+   * training-engine.js → qc-engine.js → app.js → plan-data.js → feat-profile.js → feat-approval.js → feat-roster.js →
+   * feat-plan-settings.js → feat-backup.js → feat-dashboard.js → feat-problems.js → feat-chat.js → feat-training.js → feat-qc.js
+   * (R7: window.QcEngine is not required by the boot guard either; feat-qc.js checks it). R5: window.TrainingEngine is NOT
    * required by the boot guard (feat-training.js checks it; without it no training screen / trainee names on วันนี้). A feature file registers at load time (before init) or later
    * ("late registration" works the same way). window.PlanEngine (pure engine) is loaded before this file; the boot guard
    * requires it. R3: window.XlsxLite (js/xlsx-lite.js) is NOT required — a feature checks it and hides its Excel button
@@ -5427,6 +5429,12 @@
    *     the day picture (#captureArea) — not a slot, never counted ("ต้องการ N คน" / "(ขาด N)" unchanged), never part of
    *     saveDay / the draft / the proposal; 'training.myDay' fn(date, name) → plan lines like 'plan.myDay'
    *     ("ฝึกงาน <Station>" of a trainee linked to my account: "<first name>(Trainee)", the full name or the nickname), appended after them in "ของฉันวันนี้".
+   *   R7 services (Code.gs 3.6, read only while serverHas('qc'); js/feat-qc.js): 'qc.myDay' fn(date, name) → plan lines like
+   *     'plan.myDay' — only for the server's today (getQc.today.date): {icon: 'check-circle', tone: 'warn' (not done / failed) |
+   *     'neutral', main: 'QC <unit> (<machine>)', sub} of the units the person is responsible for (required, or already done);
+   *     appended after the training lines in "ของฉันวันนี้" (myPlanLines) · 'qc' {open(unitId) → bool} (the QC sheet of a unit, or
+   *     its detail when done). The "QC วันนี้" card is a station.addPanel panel ('qc', order 30; only while the selected date is
+   *     the server's today); renderForDomain('qc') redraws วันนี้ like 'problem' so the card follows the qc domain.
    *   R3 services: 'problems.report' fn(stationId) (js/feat-problems.js; turns the station-card button on) · 'problems'
    *     {ensure, list, openSummary} (the team dashboard reads it). saveFile(blob, filename) is unchanged; an .xlsx blob
    *     (XlsxLite.build) has the type application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.
@@ -6134,7 +6142,8 @@
     renderBanners();
     renderCurrentFeature();
     // R3 FIX-CL L-1: the station cards' "ปัญหาค้าง N" follows the problem domain while วันนี้ (a legacy screen) is shown
-    if (name === 'problem' && ui.tab === 'station' && state.user) renderStationTab();
+    // R7: so does the "QC วันนี้" panel (js/feat-qc.js) with the qc domain
+    if ((name === 'problem' || name === 'qc') && ui.tab === 'station' && state.user) renderStationTab();
   }
 
   function persistDomain(d) {
@@ -6441,20 +6450,17 @@
    * an update (never on a first-ever login on a device) unless APP_CONFIG.WHATS_NEW === false. An item with `sup: true`
    * is listed only for the Supervisor (R3 FIX-CL L-8: staff cannot open Dashboard ทีม).
    */
-  // R6b (WHATS_NEW 3.5.1, owner requests 2026-11-27): the two changes of 3.5.1 first, then the five of 3.5.0 (released the
-  // same day — most phones skip it)
+  // R7 (WHATS_NEW 3.6.0, owner request 2026-11-30): daily QC in link mode — the app reminds, opens the official sheet at
+  // today's cell and the person ticks the sheet by hand (R7-SPEC §11). The last item is for the Supervisor only.
   const WHATS_NEW = Object.freeze({
-    version: '3.5.1',
+    version: '3.6.0',
     title: 'มีอะไรใหม่',
-    subtitle: 'เวอร์ชัน 3.5.1 — เทคใหม่ใน Station และแก้เวรกลางวันเองได้',
+    subtitle: 'เวอร์ชัน 3.6.0 — QC ประจำวัน',
     items: Object.freeze([
-      { icon: 'school', title: 'เทคใหม่อยู่ใน Station', text: 'หน้าวันนี้และภาพตารางเวรรายวันแสดงชื่อเทคใหม่ เช่น ชื่อ(Trainee) ใน Station ที่ฝึกวันนั้นให้อัตโนมัติ — ไม่นับเป็นจำนวนคนของ Station' },
-      { icon: 'image', title: 'ตัวอย่างภาพตรงกับไฟล์จริง', text: 'รายงานและส่งออก: ตัวอย่างภาพตารางเวรรายวันวาดขนาดเดียวกับภาพที่บันทึก แล้วย่อให้พอดีจอ', sup: true },
-      { icon: 'swap', title: 'แก้/แลกเวรกลางวันได้เอง', text: 'ตารางเวร → กลางวัน: ทุกคนแก้เวรกลางวัน ER/IPD ของวันนี้เป็นต้นไปได้เอง (กด แก้ไข หรือ แก้/แลกเวร ในของฉัน) — บันทึกชื่อผู้แก้ทุกครั้ง' },
-      { icon: 'alert-triangle', title: 'เตือนเมื่อวันลาตรงกับวันที่มีเวร', text: 'ถ้าลา (หรือขอลาที่รออนุมัติ) ตรงกับวันที่คุณมีเวรกลางวันหรือภารกิจพิเศษ แอปจะเตือนตอนลงลา และขึ้นแถบเตือนพร้อมตัวเลขที่ปุ่ม ตารางเวร จนกว่าจะหาคนแทน' },
-      { icon: 'school', title: 'ตารางฝึกงานแบบใหม่', text: 'เมนู → ตารางฝึกงาน: แถบเวลาสีตาม Station และตารางสรุปช่วง IPD / ER / Portable / OPD ของแต่ละคน · ดูได้ว่าวันไหนใครฝึกที่ไหน · ส่งออกเป็นรูปทีละรอบ/มหาวิทยาลัย' },
-      { icon: 'users', title: 'เพิ่มเทคใหม่และนักศึกษาหลายคนพร้อมกัน', text: 'Supervisor ใส่รายชื่อพร้อมชื่อเล่นและหมายเหตุ ระบบจัด IPD (IPD, ER, Portable) และ OPD อย่างละครึ่งให้อัตโนมัติ — เทคใหม่เริ่มวันไหนก็ได้ และไม่ซ้อน Station กับรอบอื่นถ้าเลี่ยงได้' },
-      { icon: 'wand', title: 'สร้างตารางเวรอัตโนมัติ', text: 'เวรกลางวัน IPD วนคน IPD + Portable + Supervisor ของเดือน · ภารกิจพิเศษจัดเฉพาะวันทำการ', sup: true }
+      { icon: 'check-circle', title: 'เตือนทำ QC ประจำวัน', text: 'แอปเตือนคนที่ประจำ Station หรือสาย Portable ของวันนั้นให้ทำ QC เครื่อง · เตือนเฉพาะวันทำการ และเริ่มเตือนเมื่อ Supervisor บันทึกการจัดคนของวันแล้ว' },
+      { icon: 'table', title: 'เปิดชีต QC ตรงช่องของวันนี้', text: 'กด ทำ QC แล้วกด เปิดชีต QC แอปจะพาไปที่ช่องติ๊กของวันนี้ในชีตของเครื่อง · ติ๊กในชีตตามปกติ แล้วกลับมากด ติ๊กแล้ว · ผ่าน หรือ มีข้อไม่ผ่าน' },
+      { icon: 'eye', title: 'ดูว่าจุดไหนทำ QC แล้ว', text: 'หน้าวันนี้มีการ์ด QC วันนี้ บอกว่าใครทำกี่โมง · เมนู → QC ประจำวัน ดูได้ทั้งรายวันและรายเดือน' },
+      { icon: 'sliders', title: 'ตั้งค่าจุด QC และลิงก์ชีต', text: 'เมนู → QC ประจำวัน → ตั้งค่า: เลือกเครื่องของแต่ละจุด และวางลิงก์ชีต QC ของแต่ละปี · มีแถบเตือนเมื่อมีจุดที่ไม่ผ่านหรือยังไม่ได้ทำ', sup: true }
     ])
   });
   const WHATS_NEW_SEEN = 'whatsNewSeen';   // core.store.prefs key: the version whose notes were shown on this device

@@ -21,7 +21,7 @@
  *  Api.inflight / Api.onActivity(fn(count))  in-flight request tracking
  *  Api.serverVersionOk       null before the first answer; false while answers lack the action/requestId echo
  *                            (Code.gs older than 2.1.0)
- *  Api.clientVersion         CLIENT_VERSION = the web release (R6b: 3.5.1), sent as clientVersion with every request
+ *  Api.clientVersion         CLIENT_VERSION = the web release (R7: 3.6.0), sent as clientVersion with every request
  *
  * Transport: POST with Content-Type text/plain (a "simple" CORS request, so
  * no preflight — Apps Script cannot answer OPTIONS). window.fetch is looked
@@ -35,14 +35,16 @@
 (function (global) {
   'use strict';
 
-  const CLIENT_VERSION = '3.5.1';
+  const CLIENT_VERSION = '3.6.0';
   const MSG_NETWORK = 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กรุณาตรวจสอบอินเทอร์เน็ต';
   const MSG_BAD_DEPLOYMENT = 'การตั้งค่า Web App ไม่ถูกต้อง (ต้องตั้งค่า Who has access เป็น Anyone)';
   const MSG_BAD_RESPONSE = 'เซิร์ฟเวอร์ตอบกลับผิดพลาดชั่วคราว';
   const MSG_GOOGLE_ERROR = 'เซิร์ฟเวอร์ Google ขัดข้องชั่วคราว';
   const MSG_NOT_CONFIGURED = 'ยังไม่ได้ตั้งค่า URL ของ Web App';
   const READ_ACTIONS = ['ping', 'listUsers', 'me', 'getData', 'getAudit', 'getMyPassword', 'getAvatars', 'getPlan',
-    'getProblems', 'getFile', 'getChat'];   // R3 reads (R3-SPEC §4.1)
+    'getProblems', 'getFile', 'getChat',    // R3 reads (R3-SPEC §4.1)
+    'getQc', 'probeQc', 'getQcAdmin',      // R7 reads (R7-SPEC §4.3; syncQc is a write)
+    'getQcLink'];                          // R7 §11: the link of today's QC cell
   const SESSION_ERRORS = ['AUTH_REQUIRED', 'PASSWORD_CHANGE_REQUIRED'];
   const TRANSIENT = ['NETWORK', 'BAD_RESPONSE', 'GOOGLE_ERROR', 'BUSY'];
   const READ_POLICY = { timeoutMs: 40000, waits: [1500] };           // 2 attempts
