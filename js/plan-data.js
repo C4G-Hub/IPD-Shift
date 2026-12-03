@@ -81,6 +81,17 @@
  *                    user edits the daytime duty (lunch cells only) of stored days; the answer's duties are stored at once;
  *                    CONFLICT / LUNCH_NO_DUTY ({dates, duties}) apply the server's current rows, then rethrow; UNKNOWN_ACTION
  *                    without 'lunchEdit' (no request)
+ *   R8 (3.7, R8-SPEC §4, feature 'notes'): the domain also stores `notes` — getPlan's [NoteDTO {id, date, time ('' | 'HH:MM'),
+ *                    text, version, by, at}] of the asked range, normalised, frozen, in the server's order (date, untimed first,
+ *                    time, creation); an older offline copy without it reads as []. Everything below answers empty while
+ *                    core.serverHas('notes') is false (a 3.6 server, or a rollback: the notes held are dropped, no request).
+ *   notes(date) → [Note] (frozen) of that date in the stored order · notesIn(from, to) → [Note] · hasNotes() → bool (the
+ *                    server announces 'notes')
+ *   saveNote(p) {id: null | id, date, time, text, baseVersion} → {note} (the answered note replaces / adds its row, a
+ *                    changed date moves it; CONFLICT {note | null}: the server's current note is applied — null = deleted
+ *                    elsewhere, removed — then it rethrows) · deleteNote(p) {id, baseVersion} → {id, deleted} (the row is
+ *                    removed; CONFLICT {note}: applied, rethrown) — Supervisor only (the server checks); UNKNOWN_ACTION
+ *                    without 'notes' (no request)
  *   lockedStation(name) → stationId | null — R2-SPEC §0.26(a): the station of an active person whose skills list holds
  *                    exactly ONE station id ("ประจำ <Station>"; the proposal never places them elsewhere — engine canWork);
  *                    null for not set, several or no stations, inactive or unknown names
@@ -109,11 +120,13 @@
   const STATS_RANGE_MSG = 'ช่วงวันที่ต้องไม่เกิน 400 วัน';
   const EMPTY = Object.freeze({ range: null, rosters: Object.freeze({}), duties: Object.freeze({}), holidays: Object.freeze({}),
     holidayYears: Object.freeze([]), assistants: Object.freeze([]), profiles: Object.freeze({}), backup: Object.freeze({}),
-    avoidPairs: Object.freeze([]), training: Object.freeze([]) });
+    avoidPairs: Object.freeze([]), training: Object.freeze([]), notes: Object.freeze([]) });
   /** R5-SPEC §1: the places of a training block / extra. */
   const TRAINING_PLACES = Object.freeze(['ipd', 'er', 'portable', 'opd', 'us', 'or', 'cancer', 'other']);
   const NO_TRAINING_MSG = 'ต้องอัปเดต Code.gs เป็นเวอร์ชัน 3.4 ก่อน';
   const NO_LUNCH_EDIT_MSG = 'ต้องอัปเดต Code.gs เป็นเวอร์ชัน 3.5 ก่อน';
+  const NO_NOTES_MSG = 'ต้องอัปเดต Code.gs เป็นเวอร์ชัน 3.7 ก่อน';
+  const NOTE_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
   let dom = null;           // core.domain('plan')
   let want = null;          // {from, to}: the wanted range
@@ -295,6 +308,24 @@
     };
   }
   function trainingList(list) { return (Array.isArray(list) ? list : []).map(normTraining).filter(Boolean); }
+  /** R8: a NoteDTO {id, date, time, text, version, by, at} or null (time '' = no time; text never empty). */
+  function normNote(n) {
+    if (!n || typeof n !== 'object' || typeof n.id !== 'string' || !n.id || !U.isValidYmd(n.date)) return null;
+    const text = str(n.text).replace(/\s+/g, ' ').trim();
+    if (!text) return null;
+    return { id: n.id, date: n.date, time: NOTE_TIME_RE.test(str(n.time)) ? n.time : '', text, version: int(n.version), by: str(n.by), at: str(n.at) };
+  }
+  function noteList(list) {
+    const seen = new Set();
+    return (Array.isArray(list) ? list : []).map(normNote).filter(n => n && !seen.has(n.id) && seen.add(n.id));
+  }
+  /** R8-SPEC §4: date, then untimed notes first, then time; equal keys keep their order (the server's creation order). */
+  function noteCmp(a, b) {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    if (!a.time !== !b.time) return a.time ? 1 : -1;
+    return a.time < b.time ? -1 : a.time > b.time ? 1 : 0;
+  }
+  function sortNotes(list) { return list.map((n, i) => [n, i]).sort((x, y) => noteCmp(x[0], y[0]) || x[1] - y[1]).map(x => x[0]); }
   function yearsOf(r) {
     if (!r) return [];
     const out = [];
@@ -306,7 +337,7 @@
   function buildData(res, range, pairsSup) {
     const r = res.range && U.isValidYmd(res.range.from) && U.isValidYmd(res.range.to) ? { from: res.range.from, to: res.range.to } : { from: range.from, to: range.to };
     const out = { range: r, rosters: {}, duties: {}, holidays: {}, holidayYears: yearsOf(r), assistants: [], profiles: {}, backup: {},
-      avoidPairs: normPairs(res.avoidPairs), pairsSup: pairsSup === true, training: trainingList(res.training) };
+      avoidPairs: normPairs(res.avoidPairs), pairsSup: pairsSup === true, training: trainingList(res.training), notes: noteList(res.notes) };
     (Array.isArray(res.rosters) ? res.rosters : []).forEach(x => { const v = normRoster(x); if (v) out.rosters[v.month] = v; });
     (Array.isArray(res.duties) ? res.duties : []).forEach(x => { const v = normDuty(x); if (v) out.duties[v.date] = v; });
     (Array.isArray(res.holidays) ? res.holidays : []).forEach(h => { if (h && U.isValidYmd(h.date)) out.holidays[h.date] = str(h.name); });
@@ -334,7 +365,8 @@
       backup: Object.assign({}, x.backup),
       avoidPairs: Array.isArray(x.avoidPairs) ? x.avoidPairs.slice() : [],
       pairsSup: x.pairsSup === true,
-      training: Array.isArray(x.training) ? x.training.slice() : []
+      training: Array.isArray(x.training) ? x.training.slice() : [],
+      notes: Array.isArray(x.notes) ? x.notes.slice() : []
     };
   }
   function valid(d) {
@@ -342,7 +374,7 @@
       ['rosters', 'duties', 'holidays', 'profiles', 'backup'].every(k => d[k] && typeof d[k] === 'object' && !Array.isArray(d[k])) &&
       Array.isArray(d.assistants) && Array.isArray(d.holidayYears);
   }
-  function emptyFor(range, pairsSup) { return deepFreeze({ range: range ? { from: range.from, to: range.to } : null, rosters: {}, duties: {}, holidays: {}, holidayYears: yearsOf(range), assistants: [], profiles: {}, backup: {}, avoidPairs: [], pairsSup: pairsSup === true, training: [] }); }
+  function emptyFor(range, pairsSup) { return deepFreeze({ range: range ? { from: range.from, to: range.to } : null, rosters: {}, duties: {}, holidays: {}, holidayYears: yearsOf(range), assistants: [], profiles: {}, backup: {}, avoidPairs: [], pairsSup: pairsSup === true, training: [], notes: [] }); }
   /** R2-SPEC §0.27: [[a, b]] → distinct pairs of two different names, names sorted inside a pair, pairs sorted. */
   function normPairs(list) {
     const seen = {}, out = [];
@@ -391,7 +423,8 @@
       return;
     }
     const isEmpty = !Object.keys(d.rosters).length && !Object.keys(d.duties).length && !Object.keys(d.holidays).length &&
-      !d.assistants.length && !Object.keys(d.profiles).length && !Object.keys(d.backup).length && !(d.training || []).length;
+      !d.assistants.length && !Object.keys(d.profiles).length && !Object.keys(d.backup).length && !(d.training || []).length &&
+      !(d.notes || []).length;
     confirmed = true;
     needFull = false;   // versions.plan '' (heard this session): no plan rows and no pairs at all — nothing to fetch
     const sup = C.isSup();
@@ -531,6 +564,10 @@
     // R5: a server without 'training' (3.3, e.g. rolled back): the trainee / student rows held are not kept either
     if (!C.serverHas('training') && valid(dom.data) && Array.isArray(dom.data.training) && dom.data.training.length) {
       dom.commit(dom.begin(), dom.version, d => deepFreeze(sortKeys(Object.assign(editable(d), { training: [] }))));
+    }
+    // R8: a server without 'notes' (3.6, e.g. rolled back): the daily notes held are not kept either
+    if (!C.serverHas('notes') && valid(dom.data) && Array.isArray(dom.data.notes) && dom.data.notes.length) {
+      dom.commit(dom.begin(), dom.version, d => deepFreeze(sortKeys(Object.assign(editable(d), { notes: [] }))));
     }
     if (!want) want = windowOf(C.selectedDate());
     if (!dom.remote) { commitEmpty(); return; }
@@ -700,6 +737,29 @@
     });
   }
 
+  /* R8-SPEC §4: daily notes (Supervisor; the server checks) — gated on the server's 'notes' feature */
+  function putNote(d, n) {
+    const v = normNote(n);
+    if (!v) return;
+    const i = d.notes.findIndex(x => x.id === v.id);
+    if (i >= 0) d.notes[i] = v; else d.notes.push(v);
+    d.notes = sortNotes(d.notes);
+  }
+  function dropNote(d, id) { d.notes = d.notes.filter(x => x.id !== id); }
+  function saveNote(p) {
+    if (!C.serverHas('notes')) return Promise.reject(apiError('UNKNOWN_ACTION', NO_NOTES_MSG));
+    return write('saveNote', p, (d, res) => putNote(d, res.note), (d, det) => {
+      if (det.note) putNote(d, det.note);
+      else if (p && typeof p.id === 'string' && p.id) dropNote(d, p.id);   // deleted on another device
+    });
+  }
+  function deleteNote(p) {
+    if (!C.serverHas('notes')) return Promise.reject(apiError('UNKNOWN_ACTION', NO_NOTES_MSG));
+    return write('deleteNote', p, (d, res) => dropNote(d, typeof res.id === 'string' && res.id ? res.id : p && p.id), (d, det) => {
+      if (det.note) putNote(d, det.note);
+    });
+  }
+
   /** saveDay's answer `duty` (core) or a CONFLICT's current duty: stored at once, no version adopted. */
   function adoptDuty(duty) {
     if (!normDuty(duty)) return false;
@@ -762,6 +822,14 @@
     });
     return out;
   }
+  /** R8: the stored daily notes (frozen, the server's order); [] without the server's 'notes' feature. */
+  function allNotes() {
+    if (!C.serverHas('notes')) return Object.freeze([]);
+    const d = data();
+    return Array.isArray(d.notes) ? d.notes : Object.freeze([]);
+  }
+  function notes(date) { return Object.freeze(U.isValidYmd(date) ? allNotes().filter(n => n.date === date) : []); }
+  function notesIn(from, to) { return Object.freeze(U.isValidYmd(from) && U.isValidYmd(to) ? allNotes().filter(n => n.date >= from && n.date <= to) : []); }
   function settings() {
     const r = C.state.rules || {};
     return Object.freeze({
@@ -891,7 +959,8 @@
     saveRoster, saveDuties, saveLunch, setHolidays, saveAssistants, setProfiles, saveBackupMsg, setPlanSettings, adoptDuty,
     engineStaff, rosterFor, assistantsFor, skillsMap, aliasesMap, eligible, leaves, linesFor, proposalInput, lockedStation,
     avoidPairs, avoidPartnersOf,
-    training, trainingOn, saveTraining, deleteTraining
+    training, trainingOn, saveTraining, deleteTraining,
+    notes, notesIn, hasNotes: () => C.serverHas('notes'), saveNote, deleteNote
   });
 
   App.register({

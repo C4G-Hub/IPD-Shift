@@ -1350,6 +1350,9 @@
     init(c) {
       C = c;
       c.provide('plan.myPhone', Object.freeze({ render: myPhoneRender }));
+      // R8 fix round 1 (m6): after a rename the core has rewritten the name inside the stored drafts ('plan-settings:<card>'):
+      // the copies held here are read again from the store on the next render
+      c.on('rename', () => { st.user = ''; });
     },
 
     mount(el) {

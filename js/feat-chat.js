@@ -1192,6 +1192,42 @@
     else if (cur === ROOM_ID) paintRoom();
   }
 
+  /**
+   * R8 fix round 1 (M1): a rename made on THIS device (core.emit('rename', {from, to, self})) — the conversations held here
+   * are keyed by names the server has just rewritten in every Chat row. They are dropped (memory, the media copy of this
+   * account — of the old account name too after a self-rename — and the receipts in flight) and read again from scratch
+   * (getChat after 0, no knownVersion), so the history stays in ONE conversation under the new name (no "(ลบแล้ว)" twin) and
+   * a reload restores the new copy. Other devices get getChat's `reset: true` (Code.gs 3.7 fix round 1), which merge() turns
+   * into the same fresh start (emptyData) and saveCopy() writes over the copy.
+   */
+  function onRename(p) {
+    if (!dom || !C.state.session || !p || typeof p !== 'object') return;
+    const from = str(p.from), to = str(p.to);
+    if (!from || !to) return;
+    syncSeq++;               // a getChat / copy write in flight belongs to the old names: its answer is dropped
+    syncing = null;
+    again = false;
+    copySaving = false;
+    copyDirty = false;
+    readQ = Object.create(null);
+    readRefused = Object.create(null);
+    if (readTimer) { clearTimeout(readTimer); readTimer = null; }
+    pending = pending.map(x => (x.peer === from ? Object.assign({}, x, { peer: to }) : x));
+    if (room.peer === from) {
+      room.peer = to;
+      if (C.current() === ROOM_ID) C.setScreenTitle(to);
+    }
+    dom.touch(() => emptyData());                 // answers requested before this point are dropped (domain seq)
+    dom.commit(dom.begin(), '', () => emptyData());   // and the version is forgotten: the next getChat asks for everything
+    restoring = Promise.resolve();                // nothing to restore this session: the copy is rebuilt from the server
+    // the copy of this account is overwritten by the next saveCopy; after a self-rename the copy kept under the old account
+    // name is removed (it would never be read again)
+    if (p.self) C.media.del(MEDIA_STORE, copyKey(from)).catch(() => undefined);
+    repaint();
+    // the next getChat (after 0, knownVersion '') runs when the heartbeat that follows the rename announces the new chat
+    // version (onStale: it differs from the forgotten one) — one request, not two
+  }
+
   function resetAll() {
     syncSeq++;
     stopPolls();
@@ -1253,6 +1289,7 @@
       dom.onStale(() => { sync('stale'); });
       c.on('visible', () => { retryReads(); if (C.current() === ROOM_ID) maybeMarkRead(); });
       c.on('online', () => { retryReads(); });
+      c.on('rename', onRename);   // R8 fix round 1 (M1)
     },
     mount(root) {
       listRoot = root;

@@ -18,7 +18,8 @@
  *   Config   {machines: [Machine], units: [Unit], myQcName, names}
  *
  * EXPORTS (window.QcEngine, frozen)
- *   GROUPS ['ipd','portable','er','other'] · GROUP_LABEL {group: 'IPD'|'Portable'|'ER'|'อื่นๆ'} · MAX_TRIES 5
+ *   GROUPS ['ipd','portable','er','cancer','other'] · GROUP_LABEL {group: 'IPD'|'Portable'|'ER'|'CANCER CENTER'|'อื่นๆ'}
+ *       (R8: the group cancer = Station CANCER CENTER, between ER and อื่นๆ) · MAX_TRIES 5
  *   ANSWERS ['Y','N','A'] · ANSWER_LABEL {Y: 'Y', N: 'N', A: 'N/A'} · SYNC_CODES (the blocked codes of §3.4 + R7 §11 'scope')
  *   itemsFlat(tpl) → [{i, gi, group, label, def}]   (template order; [] for a bad template)
  *   count(tpl) → number of items · defaults(tpl) → answers string of the defaults ('Y' / 'A')
@@ -76,8 +77,9 @@
 (function (global) {
   'use strict';
 
-  const GROUPS = Object.freeze(['ipd', 'portable', 'er', 'other']);
-  const GROUP_LABEL = Object.freeze({ ipd: 'IPD', portable: 'Portable', er: 'ER', other: 'อื่นๆ' });
+  // R8 (R8-SPEC §2): the group cancer (Station CANCER CENTER) — the server's QC_GROUPS_ in the same order
+  const GROUPS = Object.freeze(['ipd', 'portable', 'er', 'cancer', 'other']);
+  const GROUP_LABEL = Object.freeze({ ipd: 'IPD', portable: 'Portable', er: 'ER', cancer: 'CANCER CENTER', other: 'อื่นๆ' });
   const ANSWERS = Object.freeze(['Y', 'N', 'A']);
   const ANSWER_LABEL = Object.freeze({ Y: 'Y', N: 'N', A: 'N/A' });
   const SYNC_CODES = Object.freeze(['no-file', 'not-home', 'open', 'file-changed', 'name', 'protected', 'stale-day', 'scope']);

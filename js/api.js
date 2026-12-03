@@ -13,6 +13,9 @@
  *                            else (missing, too short, other characters) → a fresh id, as without the option
  *  Api.isTransient(err)      NETWORK, BAD_RESPONSE, GOOGLE_ERROR or BUSY — worth trying again later
  *  Api.newId()               R3: a fresh 22-character [A-Za-z0-9_-] id (CSPRNG) — a photo's fileId, a chat message's cid
+ *  R8 fix round 1: a token of an account the Supervisor renamed is refused with AUTH_REQUIRED {reason: 'renamed'} (or an
+ *                            AUTH_RENAMED code): the ApiError has code AUTH_REQUIRED (every caller's session-error test
+ *                            holds) and `renamed: true`
  *  Api.onAuthError = fn      invoked (before the throw) on a session error — AUTH_REQUIRED or
  *                            PASSWORD_CHANGE_REQUIRED — of a request sent with the CURRENT token
  *  Api.onStatus(fn)          connectivity: {type:'success'} the server answered (also with a refusal such as
@@ -21,7 +24,7 @@
  *  Api.inflight / Api.onActivity(fn(count))  in-flight request tracking
  *  Api.serverVersionOk       null before the first answer; false while answers lack the action/requestId echo
  *                            (Code.gs older than 2.1.0)
- *  Api.clientVersion         CLIENT_VERSION = the web release (R7: 3.6.0), sent as clientVersion with every request
+ *  Api.clientVersion         CLIENT_VERSION = the web release (R8: 3.7.0), sent as clientVersion with every request
  *
  * Transport: POST with Content-Type text/plain (a "simple" CORS request, so
  * no preflight — Apps Script cannot answer OPTIONS). window.fetch is looked
@@ -35,7 +38,7 @@
 (function (global) {
   'use strict';
 
-  const CLIENT_VERSION = '3.6.0';
+  const CLIENT_VERSION = '3.7.0';
   const MSG_NETWORK = 'เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กรุณาตรวจสอบอินเทอร์เน็ต';
   const MSG_BAD_DEPLOYMENT = 'การตั้งค่า Web App ไม่ถูกต้อง (ต้องตั้งค่า Who has access เป็น Anyone)';
   const MSG_BAD_RESPONSE = 'เซิร์ฟเวอร์ตอบกลับผิดพลาดชั่วคราว';
@@ -46,6 +49,9 @@
     'getQc', 'probeQc', 'getQcAdmin',      // R7 reads (R7-SPEC §4.3; syncQc is a write)
     'getQcLink'];                          // R7 §11: the link of today's QC cell
   const SESSION_ERRORS = ['AUTH_REQUIRED', 'PASSWORD_CHANGE_REQUIRED'];
+  /** R8 fix round 1: the server's code for a token whose account was renamed (→ ApiError AUTH_REQUIRED + renamed: true). */
+  const RENAMED_CODE = 'AUTH_RENAMED';
+  const MSG_RENAMED = 'ชื่อผู้ใช้ของคุณถูกเปลี่ยนโดย Supervisor — เข้าสู่ระบบใหม่ด้วยชื่อใหม่ (รหัสผ่านเดิม)';
   const TRANSIENT = ['NETWORK', 'BAD_RESPONSE', 'GOOGLE_ERROR', 'BUSY'];
   const READ_POLICY = { timeoutMs: 40000, waits: [1500] };           // 2 attempts
   const WRITE_POLICY = { timeoutMs: 45000, waits: [2000, 5000] };    // 3 attempts (the server dedupes by requestId)
@@ -171,6 +177,15 @@
     }
     if (env.ok) return { ok: true, data: env.data === undefined ? {} : env.data };
     const err = env.error || {};
+    // R8 fix round 1 (m5): Code.gs 3.7 refuses a token of a renamed account with AUTH_REQUIRED {reason: 'renamed'} (an
+    // AUTH_RENAMED code is read the same way) — a session error like any AUTH_REQUIRED (the code callers test), marked
+    // `renamed` so the app can say why
+    const why = err.details && typeof err.details === 'object' ? err.details.reason : '';
+    if (err.code === RENAMED_CODE || (err.code === 'AUTH_REQUIRED' && why === 'renamed')) {
+      const e = new ApiError('AUTH_REQUIRED', err.message || MSG_RENAMED, err.details);
+      e.renamed = true;
+      return { ok: false, answered: true, error: e };
+    }
     return { ok: false, answered: true, error: new ApiError(err.code || 'SERVER_ERROR', err.message || 'เกิดข้อผิดพลาดที่เซิร์ฟเวอร์', err.details) };
   }
 

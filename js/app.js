@@ -31,7 +31,7 @@
    *    ipd_boot_retry with the inline guard: after 2 only the "โหลดใหม่" button remains. init() clears the counter.
    * APP_BUILD = sw.js VERSION = the ?v= of index.html's scripts = js/api.js CLIENT_VERSION (tests/sw.test.js).
    */
-  const APP_BUILD = '3.6.0';
+  const APP_BUILD = '3.7.0';
   const BOOT_RETRY_KEY = 'ipd_boot_retry';
   // R1b: also a page of another release (its inline guard names its own build, e.g. a v2.9 index.html served from the HTTP cache
   // whose ?v=2.9.0 URLs now answer with these files): its markup is not this release's — the guard of that page takes over
@@ -170,6 +170,10 @@
     imageFailed: '⚠️ สร้างภาพไม่สำเร็จ กรุณาลองใหม่',
     sessionExpired: 'เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่',
     pwChangedRelogin: 'เปลี่ยนรหัสผ่านสำเร็จแล้ว กรุณาเข้าสู่ระบบด้วยรหัสผ่านใหม่',
+    // R8: a self-rename whose answer was lost — its retry was refused with the old token
+    renamedRelogin: 'เปลี่ยนชื่อแล้ว — กรุณาเข้าสู่ระบบด้วยชื่อใหม่ (รหัสผ่านเดิม)',
+    // R8 fix round 1 (m5): a device of the person the Supervisor renamed
+    renamedByOther: 'ชื่อผู้ใช้ของคุณถูกเปลี่ยนโดย Supervisor — เข้าสู่ระบบใหม่ด้วยชื่อใหม่ (รหัสผ่านเดิม)',
     discardDraft: 'มีการแก้ไข Station ที่ยังไม่ได้บันทึก ต้องการทิ้งการแก้ไขหรือไม่?',
     // native-dialog mode (window.confirm, tests) only: the in-app sheet asks with Thai buttons (conflictText, C-M3)
     conflict: 'ข้อมูลวันนี้ถูกแก้ไขจากเครื่องอื่นแล้ว\nกด OK เพื่อบันทึกทับด้วยข้อมูลของคุณ หรือ Cancel เพื่อโหลดข้อมูลล่าสุด',
@@ -290,6 +294,13 @@
     loginUsersPromise: null,
     pwForced: false,
     pwChangeRetried: false,   // the password change in flight is being sent again (see onSessionError)
+    renameSelfRetried: false, // R8: the Supervisor's own rename in flight is being sent again (see onSessionError)
+    renameSelfInFlight: 0,    // R8 fix round 1 (m4): the Supervisor's own rename is running — session refusals are held
+    renameAuthHeld: null,     // the refusal held meanwhile (ApiError) | null
+    // R8 fix round 1 (m6): the rename mark of Code.gs 3.7 (the "~<hex>" end of versions.chat, new after every rename): the
+    // last one seen ('' none yet, null = not known on this device) and a change heard in the getData answer being applied
+    renameMark: null,
+    renameHeard: null,
     setupCancelable: false,
     pendingLeave: null,       // {staff, date, type} — the option picked in the leave sheet, not saved yet
     leaveSheet: null,         // {staff, date, locked} while the leave sheet (#confirmLeaveModal) is open
@@ -920,7 +931,8 @@
       user: state.user, supervisor: state.supervisor, staff: state.staff, stationCounts: state.stationCounts,
       days: state.days, leaves: state.leaves, loaded: state.loaded,
       // R1b: what the server announced (an offline start shows the same screens), and this user's requests
-      requests: state.requests, rules: state.rules, serverMode: ui.serverMode, features: Object.keys(serverFeatures)
+      requests: state.requests, rules: state.rules, serverMode: ui.serverMode, features: Object.keys(serverFeatures),
+      renameMark: ui.renameMark   // R8 fix round 1 (m6): the last rename mark this device saw (null = not known)
     }));
   }
 
@@ -947,6 +959,7 @@
     if (c.serverMode === 'v3' && Array.isArray(c.features)) setServerFeatures(c.features);
     if (c.rules && typeof c.rules === 'object') applyRules(c.rules);
     if (c.serverMode === 'v3' && Array.isArray(c.requests)) setRequests(c.requests);   // CL-4: only what a v3 server listed
+    ui.renameMark = typeof c.renameMark === 'string' ? c.renameMark : null;   // R8 fix round 1 (m6)
     return true;
   }
 
@@ -1105,6 +1118,7 @@
     if (data.rules && typeof data.rules === 'object') changed = applyRules(data.rules) || changed;
     if (data.versions && typeof data.versions === 'object') {
       Object.keys(data.versions).forEach(name => { if (name !== 'core') setRemoteVersion(name, data.versions[name]); });
+      noteRenameMark(data.versions.chat);
     }
     if (o.requests && Array.isArray(data.requests) && o.reqSeq === ui.requestsSeq) changed = setRequests(data.requests) || changed;
     return changed;
@@ -1273,6 +1287,13 @@
     persistCache();
     warnIfOldServer();
     emit('data', { from, to, changed: !unchanged });
+    // R8 fix round 1 (m6): this answer announced a rename made on another device — only the rename mark tells (the "~<mark>"
+    // of versions.chat changed; Code.gs 3.7 sends it with an empty chat too); never guessed from the staff list
+    if (ui.renameHeard) {
+      const prev = ui.renameHeard.prev;
+      ui.renameHeard = null;
+      spawn(() => onRenameHeard(prev));
+    }
     return !unchanged;
   }
 
@@ -1449,10 +1470,18 @@
       if (!ui.pwForced) { openPasswordModal(true); render(); }
       return;
     }
+    // R8 fix round 1 (m4): while the Supervisor's own rename runs, a refusal of another request sent with the old token (the
+    // server bumped every version at the end of the rename, the rename's answer with the new token is still on its way) is
+    // held — the rename flow drops it when its answer arrives, or signs out afterwards when the rename failed
+    if (ui.renameSelfInFlight > 0) { ui.renameAuthHeld = e; return; }
     // A retried password change whose first attempt went through finds its old token revoked: the change
     // itself succeeded, only its answer (with the new token) was lost.
-    const msg = ui.pwChangeRetried ? MSG.pwChangedRelogin : MSG.sessionExpired;
+    // R8 fix round 1 (m5): a token of an account the Supervisor renamed (Api: AUTH_RENAMED → renamed) says so on the login
+    // screen, whose name list is read again (showLogin) — the new name is there
+    const renamed = e.renamed === true && !ui.renameSelfRetried;
+    const msg = ui.pwChangeRetried ? MSG.pwChangedRelogin : ui.renameSelfRetried ? MSG.renamedRelogin : renamed ? MSG.renamedByOther : MSG.sessionExpired;
     doLogout();
+    if (renamed || msg === MSG.renamedRelogin) showLoginError(msg, 'renamed');
     toast(msg, 4000);
   }
   function isSessionError(e) { return !!e && (e.code === 'AUTH_REQUIRED' || e.code === 'PASSWORD_CHANGE_REQUIRED'); }
@@ -1591,11 +1620,14 @@
     if (ui.pwForced) return;
     toast(`👋 ยินดีต้อนรับคุณ ${state.user.name}`);
     await refresh({ quiet: true });
+    maybeResumeRename();   // R8 fix round 1 (m2)
     maybeShowWhatsNew();
   }
 
   function beginSession(d) {
     ui.epoch++;
+    ui.renameMark = null;   // R8 fix round 1 (m6): learnt from the first heartbeat of this session
+    ui.renameHeard = null;
     closeSessionSheets();
     clearDataState();
     const user = d.user;
@@ -1612,6 +1644,8 @@
   }
 
   function doLogout() {
+    ui.renameMark = null;   // R8 fix round 1 (m6)
+    ui.renameHeard = null;
     lsRemove(LS.session);
     lsRemove(LS.cache);
     lsRemove(LS.cacheV2);
@@ -2854,7 +2888,9 @@
     const remark = known ? viewRemark(date) : '';
     setText(view, remark || (known ? withDay('ไม่มีหมายเหตุสำหรับ', date) : '-'));
     view.className = REMARK_VIEW_BASE + (remark ? 'bg-sun-50 border-sun-200 text-ink-900' : 'bg-white border-ink-100 text-slate-500');
-    setVisible(view, !sup);
+    // R8: the day's notes come first; with notes and no remark, staff see the notes alone (no "ไม่มีหมายเหตุ…" under them)
+    renderStationNotes();
+    setVisible(view, !sup && !(!remark && dayNotes(date).length));
   }
 
   /** Save / copy / paste / clear work on the selected day's data, so they wait until it is loaded. */
@@ -3476,7 +3512,27 @@
   /** R3 F-1: the holiday marker of a calendar cell (a short bar: unlike the circle / diamond of the leave markers). */
   const CAL_HOLIDAY_MARK = 'block w-2.5 h-1 rounded-full bg-coral-600';
   const CAL_HOLIDAY_MARK_SEL = 'block w-2.5 h-1 rounded-full bg-white';
-  const CAL_HOLIDAY_LEGEND = 'inline-block align-middle mr-1.5 w-2.5 h-1 rounded-full bg-coral-600';
+  /**
+   * R8 (R8-SPEC §5): a holiday is clear at a glance on a 375 px phone — a coral-tinted cell (the heat tint instead while
+   * people are on leave) with a 2 px coral border, the number on a coral pill, and the word "หยุด" where the count of people
+   * would be (a day with people on leave shows the count there; the tint, border, number and bar still say "holiday").
+   * Today keeps its accent ring, the selected day its brand fill (word and bar turn white); fix round 1 (n3): on both the number
+   * stays a holiday pill (coral on today, a white pill with the coral number on the selected day). Weekends unchanged.
+   */
+  const CAL_HOLIDAY_BG = 'bg-coral-50';
+  const CAL_HOLIDAY_BORDER = 'border-2 border-coral-400';
+  const CAL_HOLIDAY_NUM = 'bg-coral-100 text-coral-700 ring-1 ring-coral-300';
+  const CAL_HOLIDAY_NUM_SEL = 'bg-white text-coral-700';
+  const CAL_HOLIDAY_WORD = 'absolute bottom-0.5 inset-x-0 text-xs font-semibold leading-4 whitespace-nowrap text-coral-700';
+  const CAL_HOLIDAY_WORD_SEL = 'absolute bottom-0.5 inset-x-0 text-xs font-semibold leading-4 whitespace-nowrap text-white';
+  /** R8: the legend of the holiday look (a small cell: coral tint, coral border, the bar) leading "วันหยุดเดือนนี้". */
+  const CAL_HOLIDAY_LEGEND = 'relative inline-block align-middle mr-1.5 w-5 h-4 rounded-md border-2 border-coral-400 bg-coral-50';
+  const CAL_HOLIDAY_LEGEND_BAR = 'absolute left-0.5 bottom-0.5 w-2.5 h-1 rounded-full bg-coral-600';
+  /** R8 (R8-SPEC §4): a day with daily notes — a lilac square (unlike the circle, the diamond and the holiday bar). */
+  const CAL_NOTE_MARK = 'block w-2 h-2 rounded-[2px] bg-lilac-700';
+  const CAL_NOTE_MARK_SEL = 'block w-2 h-2 rounded-[2px] bg-white';
+  /** R8: UiKit.cls.calMarks with a smaller gap — three markers (doctor visit, request, note) still fit a 360 px cell. */
+  const CAL_MARKS_TIGHT = 'absolute top-[27px] left-1.5 flex items-center gap-1';
   /**
    * R3 FIX-CL2 Q-4: a holiday name for the month list — every space-separated part an inline-block (moved to the next line
    * whole instead of being cut by the Thai line breaker, which does not know names such as "ชนกาธิเบศร"; a part longer
@@ -3507,7 +3563,7 @@
     const today = U.todayStr();
     $('calMonthLabel').textContent = U.thaiMonthYear(month);
 
-    let loading = false, missing = false, knownDays = 0, total = 0, partials = 0, pendings = 0;
+    let loading = false, missing = false, knownDays = 0, total = 0, partials = 0, pendings = 0, noteDays = 0;
     const byType = nameMap();
     ensureCalHolidays(month);
     const hol = calHolidays();
@@ -3527,8 +3583,10 @@
       pendings += lines.pending.length;
       const holiday = hol.has(date) ? String(hol.get(date) || '') : null;
       if (holiday !== null) monthHol.push([date, holiday]);
+      const notes = dayNotes(date).length;   // R8: daily notes (plan data; [] without the server's 'notes')
+      if (notes) noteDays++;
       return calDayHtml(date, known ? list.length : null, i % 7 === 0, date === today, date === state.selectedDate,
-        { partial: lines.partial.length, pending: lines.pending.length, holiday });
+        { partial: lines.partial.length, pending: lines.pending.length, holiday, notes });
     });
     const head = U.THAI_WEEKDAYS_SHORT.map((d, i) =>
       `<div class="text-xs font-medium leading-6 ${i === 0 ? 'text-coral-600' : 'text-slate-500'}">${d}</div>`).join('');
@@ -3538,7 +3596,7 @@
     // date never wraps, the name only breaks at its spaces (each space-separated part is kept whole when it fits)
     const holEl = $('calHolidays');
     setHtml(holEl, monthHol.length
-      ? `<p><span class="${CAL_HOLIDAY_LEGEND}" data-cal-holiday-legend aria-hidden="true"></span>วันหยุดเดือนนี้</p>` +
+      ? `<p><span class="${CAL_HOLIDAY_LEGEND}" data-cal-holiday-legend aria-hidden="true"><span class="${CAL_HOLIDAY_LEGEND_BAR}"></span></span>วันหยุดเดือนนี้</p>` +
         `<ul class="mt-0.5 space-y-0.5" data-cal-holiday-list>` +
         monthHol.map(h => `<li class="flex items-baseline gap-x-1.5" data-cal-holiday-item="${h[0]}">` +
           `<span class="shrink-0 whitespace-nowrap tabular-nums" data-cal-holiday-date="${h[0]}">${esc(U.thaiDateShort(h[0], { year: false }))}</span>` +
@@ -3570,7 +3628,10 @@
         [partials ? `<span class="whitespace-nowrap">ลาบางช่วง (ยังทำงาน) ${partials} ครั้ง</span>` : '',
           pendings ? `<span class="whitespace-nowrap">รออนุมัติ ${pendings} คำขอ</span>` : ''].filter(Boolean).join(' · ') + '</span>' : ''));
     setVisible($('calMarkLegend'), ui.serverMode === 'v3' && serverHas('leave2'));
+    setVisible($('calNoteLegend'), serverHas('notes'));   // R8: the note marker's legend
+    $('leaveCalendar').dataset.noteDays = String(noteDays);
     renderCalDayDetail(month);
+    syncNoteSheet();
   }
 
   /** count: people on leave (null = that day's data is not on this device). */
@@ -3585,28 +3646,40 @@
     // CL-13: a doctor visit is a circle, a pending request a diamond (shape and colour), in their own row under the number;
     // white on the selected (brand-600) day
     // R3 F-1: a holiday's short bar leads the markers' row (it never sits on the number, even at 320 px)
-    const marks = (typeof ex.holiday === 'string' ? `<span class="${selected ? CAL_HOLIDAY_MARK_SEL : CAL_HOLIDAY_MARK}" data-cal-holiday data-mark="holiday"></span>` : '') +
+    // R8: the row holds at most three markers at 360 px — with two leave / note markers the holiday bar is left out (the cell's
+    // tint, border, number and "หยุด" / its label still say "holiday"); three markers sit closer together
+    const others = (ex.partial ? 1 : 0) + (ex.pending ? 1 : 0) + (ex.notes ? 1 : 0);
+    const marks = (typeof ex.holiday === 'string' && others <= 1 ? `<span class="${selected ? CAL_HOLIDAY_MARK_SEL : CAL_HOLIDAY_MARK}" data-cal-holiday data-mark="holiday"></span>` : '') +
       (ex.partial ? `<span class="${selected ? k.calMarkPartialSel : k.calMarkPartial}" data-mark="partial"></span>` : '') +
-      (ex.pending ? `<span class="${selected ? k.calMarkPendingSel : k.calMarkPending}" data-mark="pending"></span>` : '');
-    const said = [ex.partial ? `ลาบางช่วง ${ex.partial} คน` : '', ex.pending ? `รออนุมัติ ${ex.pending} คำขอ` : ''].filter(Boolean).join(' · ');
-    // R3 F-1: a holiday (ex.holiday = its name, '' when unnamed; null = none) — the number in the Sunday tone, a short bar
-    // marker in the markers' row, and "วันหยุด: <name>" in the cell's label
+      (ex.pending ? `<span class="${selected ? k.calMarkPendingSel : k.calMarkPending}" data-mark="pending"></span>` : '') +
+      // R8: daily notes — a lilac square, last in the row
+      (ex.notes ? `<span class="${selected ? CAL_NOTE_MARK_SEL : CAL_NOTE_MARK}" data-mark="note"></span>` : '');
+    const said = [ex.partial ? `ลาบางช่วง ${ex.partial} คน` : '', ex.pending ? `รออนุมัติ ${ex.pending} คำขอ` : '',
+      ex.notes ? `โน้ต ${ex.notes} รายการ` : ''].filter(Boolean).join(' · ');
+    // R3 F-1: a holiday (ex.holiday = its name, '' when unnamed; null = none) — a short bar marker in the markers' row and
+    // "วันหยุด: <name>" in the cell's label; R8: the coral cell look of CAL_HOLIDAY_* (the number on a coral pill, "หยุด")
     const holiday = typeof ex.holiday === 'string';
     const i = count === null ? -1 : Math.min(count, CAL_HEAT_BG.length - 1);
-    const bg = i < 0 ? 'bg-cream-50 border-dashed' : CAL_HEAT_BG[i];
-    const border = isToday && !selected ? k.calCellToday : i < 0 ? 'border-ink-200' : CAL_HEAT_BORDER[i];
-    // CL-13: a Sunday number on a strongly tinted day (3+ people) sits on a white chip (AA for 12 px text)
-    const num = k.calNum + ' ' + (selected ? k.calNumSel : isToday ? k.calNumToday : sunday || holiday ? (i >= 3 ? k.calNumSundayTint : k.calNumSunday) : 'text-ink-700');
+    // R8: a holiday without people on leave (or not on this device yet) is tinted coral; with people on leave the heat tint stays
+    const bg = holiday && i <= 0 ? CAL_HOLIDAY_BG + (i < 0 ? ' border-dashed' : '') : i < 0 ? 'bg-cream-50 border-dashed' : CAL_HEAT_BG[i];
+    const border = isToday && !selected ? k.calCellToday : holiday ? CAL_HOLIDAY_BORDER : i < 0 ? 'border-ink-200' : CAL_HEAT_BORDER[i];
+    // CL-13: a Sunday number on a strongly tinted day (3+ people) sits on a white chip (AA for 12 px text); R8: a holiday's on a
+    // coral pill
+    // fix round 1 (n3): the holiday keeps its number pill on today (the accent ring says "today") and on the selected day (a
+    // white pill with the coral number on the brand fill) — still recognisable as a holiday when the count / markers fill it
+    const num = k.calNum + ' ' + (selected ? (holiday ? CAL_HOLIDAY_NUM_SEL : k.calNumSel) : holiday ? CAL_HOLIDAY_NUM : isToday ? k.calNumToday : sunday ? (i >= 3 ? k.calNumSundayTint : k.calNumSunday) : 'text-ink-700');
     const label = U.thaiDate(date) + (isToday ? ' (วันนี้)' : '') + (holiday ? ' · วันหยุด' + (ex.holiday ? ': ' + ex.holiday : '') : '') +
       (count === null ? ' — ยังไม่มีข้อมูล' : count ? ` — ลา ${count} คน` : ' — ไม่มีผู้ลา') + (said ? ' · ' + said : '');
     return `<button type="button" class="${k.calCell} ${bg} ${border}" ` +
         `data-date="${date}" data-count="${count === null ? '' : count}" aria-pressed="${selected ? 'true' : 'false'}"` +
-        `${isToday ? ' aria-current="date" data-today="1"' : ''}${holiday ? ' data-holiday="1"' : ''} aria-label="${esc(label)}" title="${esc(label)}">` +
+        `${isToday ? ' aria-current="date" data-today="1"' : ''}${holiday ? ' data-holiday="1"' : ''}${ex.notes ? ` data-notes="${ex.notes}"` : ''} aria-label="${esc(label)}" title="${esc(label)}">` +
       (selected ? `<span class="${k.calSelFill}" data-cal-selected aria-hidden="true"></span>` : '') +
       `<span class="${num}">${Number(date.slice(8))}</span>` +
       // CL-13: below 360 px the cell shows only the number of people ("คน" is in the cell's label)
       (count ? `<span class="${selected ? k.calCountSel : k.calCount}">${count}<span class="max-[359px]:hidden"> คน</span></span>` : '') +
-      (marks ? `<span class="${k.calMarks}" data-cal-marks aria-hidden="true">${marks}</span>` : '') +
+      // R8: "หยุด" where the count would be (a holiday without people on leave)
+      (holiday && !count ? `<span class="${selected ? CAL_HOLIDAY_WORD_SEL : CAL_HOLIDAY_WORD}" data-cal-holiday-word aria-hidden="true">หยุด</span>` : '') +
+      (marks ? `<span class="${others >= 3 ? CAL_MARKS_TIGHT : k.calMarks}" data-cal-marks aria-hidden="true">${marks}</span>` : '') +
     `</button>`;
   }
 
@@ -3623,10 +3696,15 @@
     // R3 F-1: the selected day's holiday as its own line under the day header ("วันหยุด: <name>")
     const hol = calHolidays();
     const holLine = hol.has(date)
-      ? `<p class="text-[0.8125rem] font-medium leading-5 text-coral-700 break-words" data-cal-holiday-line>${esc('วันหยุด' + (hol.get(date) ? ': ' + hol.get(date) : ''))}</p>`
+      // R8: a coral chip like the holiday cells
+      ? `<p class="inline-flex items-center gap-1.5 max-w-full px-2.5 py-0.5 rounded-xl bg-coral-50 border-2 border-coral-200 text-[0.8125rem] font-medium leading-5 text-coral-700 break-words" data-cal-holiday-line>` +
+        `${Kit.icon('calendar-off', 'w-4 h-4 shrink-0')}<span class="min-w-0">${esc('วันหยุด' + (hol.get(date) ? ': ' + hol.get(date) : ''))}</span></p>`
       : '';
+    // R8: the day's notes (plan data — shown whether or not the leave data of the day is on this device)
+    const notes = notesBlockHtml(date, 'cal');
+    const notesPart = notes ? `<div class="pt-2 border-t-2 border-cream-100" data-cal-notes data-date="${date}">${notes}</div>` : '';
     if (!dayKnown(date)) {
-      setHtml(el, title + '</p>' + holLine + muted('ยังไม่มีข้อมูลในเครื่อง'));
+      setHtml(el, title + '</p>' + holLine + muted('ยังไม่มีข้อมูลในเครื่อง') + notesPart);
       return;
     }
     const lines = filteredLines(date);
@@ -3637,7 +3715,7 @@
         leaveCountsText(lines).split(' · ').map(t => `<span class="whitespace-nowrap">${esc(t)}</span>`).join(' · ') + '</p>'
       : ` — <span data-cal-counts>ลา ${lines.absent.length} คน</span></p>`;
     setHtml(el, title + counts + holLine +
-      (lines.absent.length + lines.partial.length + lines.pending.length ? linesHtml(lines) : muted('ไม่มีผู้ลา')));
+      (lines.absent.length + lines.partial.length + lines.pending.length ? linesHtml(lines) : muted('ไม่มีผู้ลา')) + notesPart);
   }
 
   /** Shows `month` at once (whatever is loaded) and fetches its missing days. */
@@ -3656,8 +3734,9 @@
   }
 
   function onCalendarClick(e) {
-    const t = e.target && e.target.closest ? e.target.closest('.cal-day, [data-cal]') : null;
+    const t = e.target && e.target.closest ? e.target.closest('.cal-day, [data-cal], [data-note-act]') : null;
     if (!t) return;
+    if (t.dataset.noteAct) { onNoteAction(t); return; }   // R8: the day panel's notes
     if (t.classList.contains('cal-day')) { spawn(() => setSelectedDate(t.dataset.date)); return; }
     const action = t.dataset.cal;
     if (action === 'prev' || action === 'next') showCalMonth(U.addMonths(calMonth(), action === 'next' ? 1 : -1));
@@ -3670,10 +3749,270 @@
     }
   }
 
+  /* ---------- R8: daily notes (R8-SPEC §4) — Supervisor-only editing, everyone sees ---------- */
+  /*
+   * The notes live in the plan data (js/plan-data.js: notes(date), saveNote, deleteNote) and come with getPlan for the plan
+   * range (the leave calendar widens it to the month shown, like its holidays). Everything here is gated on the server's
+   * 'notes' feature: a 3.6 server shows no note UI and gets no note request. They appear in the leave calendar (a lilac
+   * square marker, the selected day's panel), on วันนี้ (หมายเหตุของวัน, above the remark) and in the day picture.
+   */
+  const NOTE_MAX = 200;
+  const NOTE_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const NOTE_ROW_BTN = 'w-full flex items-start gap-2 min-h-[44px] px-2.5 py-1.5 rounded-xl bg-white border-2 border-lilac-100 text-left active:bg-lilac-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-lilac-400';
+  const NOTE_DOT = '<span class="block shrink-0 mt-2 w-2 h-2 rounded-[2px] bg-lilac-700" aria-hidden="true"></span>';
+  /** The open note sheet: {id (null = new), date, baseVersion, busy: '' | 'save' | 'delete', error} | null. */
+  let noteEd = null;
+  let noteSheetEl = null;
+
+  function dayNotes(date) {
+    if (!state.user || !serverHas('notes')) return [];
+    const plan = use('plan');
+    if (!plan || typeof plan.notes !== 'function') return [];
+    try { const list = plan.notes(date); return Array.isArray(list) ? list : []; } catch (e) { console.error('[core] notes failed:', e); return []; }
+  }
+  function canEditNotes() { const plan = use('plan'); return isSup() && serverHas('notes') && !!plan && typeof plan.saveNote === 'function'; }
+  /** "09:00 มีเคส VIP มา IPD" (an untimed note: the text alone). */
+  function noteText(n) { return (n.time ? n.time + ' ' : '') + n.text; }
+
+  /**
+   * "โน้ตประจำวัน" of a date: the heading, the notes (time in bold, then the text) and, for the Supervisor, เพิ่มโน้ต and a tap
+   * on a note to edit / delete it. '' when there is nothing to show (no notes for staff, or no 'notes' on the server).
+   * where: 'cal' (the leave calendar's day panel) | 'station' (วันนี้ → หมายเหตุของวัน).
+   */
+  function notesBlockHtml(date, where) {
+    if (!state.user || !serverHas('notes')) return '';
+    const list = dayNotes(date);
+    const sup = canEditNotes();
+    if (!list.length && !sup) return '';
+    const k = Kit.cls;
+    const item = n => {
+      const body = `<span class="min-w-0 flex-1 text-sm leading-6 text-slate-700 break-words [overflow-wrap:anywhere]">` +
+        (n.time ? `<span class="font-semibold tabular-nums text-ink-900" data-note-time>${esc(n.time)}</span> ` : '') +
+        `<span data-note-text>${esc(n.text)}</span></span>`;
+      return sup
+        ? `<li><button type="button" class="${NOTE_ROW_BTN}" data-note="${esc(n.id)}" data-note-act="edit" data-id="${esc(n.id)}" data-date="${n.date}"` +
+          ` aria-label="${esc('แก้ไขหรือลบโน้ต: ' + noteText(n))}">${NOTE_DOT}${body}${Kit.icon('pencil', 'w-4 h-4 shrink-0 mt-1 text-lilac-700')}</button></li>`
+        : `<li class="flex items-start gap-2" data-note="${esc(n.id)}">${NOTE_DOT}${body}</li>`;
+    };
+    return `<div class="space-y-1.5" data-notes-list="${where}" data-date="${date}" data-count="${list.length}">` +
+      `<div class="flex items-center gap-2 min-h-[28px]"><h3 class="flex-1 min-w-0 font-display text-[0.8125rem] font-medium leading-5 text-lilac-800">โน้ตประจำวัน</h3>` +
+      (sup ? `<button type="button" class="${k.btn} ${k.btnTonal} ${k.btnCompact}" data-note-act="add" data-date="${date}">เพิ่มโน้ต</button>` : '') + `</div>` +
+      (list.length ? `<ul class="space-y-1">${list.map(item).join('')}</ul>`
+        : `<p class="text-[0.8125rem] leading-5 text-slate-500" data-notes-empty>ยังไม่มีโน้ต — เช่น "09:00 มีเคส VIP มา IPD"</p>`) +
+      `</div>`;
+  }
+
+  /** วันนี้ → หมายเหตุของวัน: the selected date's notes above the remark (renderRemark calls it). */
+  function renderStationNotes() {
+    const el = $('stationNotes');
+    if (!el) return;
+    const html = notesBlockHtml(state.selectedDate, 'station');
+    setHtml(el, html);
+    setVisible(el, !!html);
+    syncNoteSheet();
+  }
+
+  /** A tap on เพิ่มโน้ต / a note (calendar panel or วันนี้). */
+  function onNoteAction(t) {
+    const act = t.dataset.noteAct;
+    if (!canEditNotes()) { if (act === 'add' || act === 'edit') toast(MSG.supOnly); return; }
+    if (act === 'add') openNoteSheet(null, t.dataset.date || state.selectedDate);
+    else if (act === 'edit') {
+      const n = dayNotes(t.dataset.date || state.selectedDate).find(x => x.id === t.dataset.id);
+      if (n) openNoteSheet(n, n.date);
+    }
+  }
+
+  function ensureNoteSheet() {
+    if (noteSheetEl && noteSheetEl.isConnected) return noteSheetEl;
+    const el = document.createElement('div');
+    el.className = Kit.cls.sheetWrap + ' md:p-4';
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-modal', 'true');
+    el.setAttribute('aria-labelledby', 'noteSheetTitle');
+    el.dataset.noteSheet = '';
+    el.addEventListener('click', onNoteSheetClick);
+    el.addEventListener('input', onNoteSheetInput);
+    el.addEventListener('keydown', e => {
+      if (e.defaultPrevented || e.key !== 'Enter' || !(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      spawn(saveNoteFlow, WRITE);
+    });
+    document.body.appendChild(el);
+    noteSheetEl = el;
+    return el;
+  }
+  function noteSheetOpen() { return !!noteSheetEl && Kit.sheet.isOpen(noteSheetEl); }
+  function closeNoteSheet() { if (noteSheetOpen()) Kit.sheet.close(noteSheetEl, 'api'); noteEd = null; }
+  /** The sheet belongs to the Supervisor of a server with 'notes': a role change / rollback closes it. */
+  function syncNoteSheet() { if (noteSheetOpen() && !canEditNotes() && !(noteEd && noteEd.busy)) closeNoteSheet(); }
+
+  /** n: the note to edit (null = a new note of `date`). Bottom sheet: optional time, text ≤ 200 with a counter. */
+  function openNoteSheet(n, date) {
+    const k = Kit.cls;
+    const el = ensureNoteSheet();
+    noteEd = { id: n ? n.id : null, date, baseVersion: n ? n.version : 0, busy: '', error: '' };
+    el.dataset.noteSheet = n ? 'edit' : 'new';
+    el.dataset.date = date;
+    const time = n ? n.time : '';
+    const meta = n && (n.by || n.at) ? [n.by, n.at ? U.thaiStampShort(n.at) : ''].filter(Boolean).join(' · ') : '';
+    el.innerHTML = `<div class="uk-safe-b ${k.sheetFrame}" data-sheet-panel><div class="${k.sheetGrabber}" aria-hidden="true"></div>` +
+      `<div class="${k.sheetHead}"><h2 id="noteSheetTitle" class="flex-1 min-w-0 outline-none ${k.sheetTitle}" data-sheet-title tabindex="-1">${n ? 'แก้ไขโน้ต' : 'เพิ่มโน้ตประจำวัน'}</h2>` +
+      `<button type="button" class="${k.iconBtn}" data-sheet-close aria-label="ปิด">${Kit.icon('chevron-down', 'w-5 h-5')}</button></div>` +
+      `<div class="${k.sheetScroll}">` +
+        `<p class="${k.textMeta}" data-note-date>${esc(U.thaiDate(date))}</p>` +
+        `<div class="space-y-1"><label class="${k.label}" for="noteTimeInput">เวลา <span class="font-normal text-slate-500">(ไม่บังคับ)</span></label>` +
+          `<div class="flex items-center gap-2"><input type="time" id="noteTimeInput" class="${k.timeInput} flex-1 min-w-0" data-note-in="time" value="${esc(time)}" step="60">` +
+          `<button type="button" class="${k.btn} ${k.btnSecondary} ${k.btnCompact} shrink-0${time ? '' : ' hidden'}" data-note-act="no-time">ไม่ระบุเวลา</button></div></div>` +
+        `<div class="space-y-1"><label class="${k.label}" for="noteTextInput">ข้อความ</label>` +
+          `<textarea id="noteTextInput" rows="3" maxlength="${NOTE_MAX}" class="${k.textarea}" data-note-in="text" aria-describedby="noteTextCount"` +
+          ` placeholder="เช่น มีเคส VIP มา IPD · ช่างมาล้างแอร์">${esc(n ? n.text : '')}</textarea>` +
+          `<p id="noteTextCount" class="text-right ${k.textCaption}" data-note-count aria-live="polite"></p></div>` +
+        (meta ? `<p class="${k.textCaption}" data-note-meta>แก้ไขล่าสุด: ${esc(meta)}</p>` : '') +
+        `<p class="${k.fieldError} hidden" role="alert" data-note-error></p>` +
+        (n ? `<button type="button" class="${k.btn} ${k.btnGhostDanger} w-full" data-note-act="delete">${Kit.icon('trash', 'w-5 h-5')}ลบโน้ตนี้</button>` : '') +
+      `</div>` +
+      `<div class="${k.sheetActions}"><button type="button" class="${k.btn} ${k.btnSecondary} flex-1" data-sheet-close>ยกเลิก</button>` +
+      `<button type="button" class="${k.btn} ${k.btnPrimary} flex-1" data-note-act="save">${n ? 'บันทึก' : 'เพิ่มโน้ต'}</button></div></div>`;
+    paintNoteSheet();
+    Kit.sheet.open(el, { initialFocus: n ? '[data-sheet-title]' : '[data-note-in="text"]', onClose: () => { noteEd = null; } });
+  }
+  function noteField(name) { return noteSheetEl ? noteSheetEl.querySelector('[data-note-in="' + name + '"]') : null; }
+  /** Counter, the no-time button, the error line and the busy state of the open sheet. */
+  function paintNoteSheet() {
+    if (!noteSheetEl || !noteEd) return;
+    const ta = noteField('text'), ti = noteField('time');
+    const len = ta ? ta.value.length : 0;
+    const cnt = noteSheetEl.querySelector('[data-note-count]');
+    if (cnt) {
+      setText(cnt, len + '/' + NOTE_MAX);
+      cnt.classList.toggle('text-coral-700', len >= NOTE_MAX);
+    }
+    const nt = noteSheetEl.querySelector('[data-note-act="no-time"]');
+    if (nt) nt.classList.toggle('hidden', !(ti && ti.value));
+    const err = noteSheetEl.querySelector('[data-note-error]');
+    if (err) {
+      setHtml(err, noteEd.error ? Kit.icon('alert-triangle', 'w-4 h-4 shrink-0 mt-0.5') + `<span>${esc(noteEd.error)}</span>` : '');
+      err.classList.toggle('hidden', !noteEd.error);
+    }
+    noteSheetEl.querySelectorAll('[data-note-act="save"], [data-note-act="delete"]').forEach(b => {
+      if (b.dataset.busy !== '1') b.disabled = !!noteEd.busy;
+    });
+  }
+  function noteError(msg) { if (noteEd) { noteEd.error = msg || ''; paintNoteSheet(); } }
+  function onNoteSheetInput() { if (noteEd && noteEd.error) noteEd.error = ''; paintNoteSheet(); }
+  function onNoteSheetClick(e) {
+    const t = e.target && e.target.closest ? e.target.closest('[data-note-act], [data-sheet-close]') : null;
+    if (!t || t.disabled) return;
+    if (t.hasAttribute('data-sheet-close')) { if (!(noteEd && noteEd.busy)) closeNoteSheet(); return; }
+    const act = t.dataset.noteAct;
+    if (act === 'no-time') {
+      const ti = noteField('time');
+      if (ti) { ti.value = ''; ti.focus(); }
+      paintNoteSheet();
+    } else if (act === 'save') spawn(saveNoteFlow, WRITE);
+    else if (act === 'delete') spawn(deleteNoteFlow, WRITE);
+  }
+
+  /** CONFLICT of a note write: the server's current note fills the sheet (null = deleted elsewhere: the sheet closes). */
+  function onNoteConflict(e) {
+    const cur = e.details && typeof e.details === 'object' ? e.details.note : null;
+    if (!cur || typeof cur !== 'object') {
+      closeNoteSheet();
+      toast('⚠️ โน้ตนี้ถูกลบจากเครื่องอื่นแล้ว', 5000, { error: true });
+      return;
+    }
+    noteEd.id = cur.id;
+    noteEd.date = cur.date;
+    noteEd.baseVersion = cur.version | 0;
+    const ti = noteField('time'), ta = noteField('text');
+    if (ti) ti.value = NOTE_TIME_RE.test(cur.time || '') ? cur.time : '';
+    if (ta) ta.value = String(cur.text || '');
+    noteError('โน้ตนี้ถูกแก้ไขจากเครื่องอื่นแล้ว — แสดงข้อความล่าสุดแล้ว ตรวจแล้วกดบันทึกอีกครั้ง');
+  }
+
+  async function saveNoteFlow() {
+    if (!noteEd || noteEd.busy || !noteSheetOpen()) return;
+    if (!canEditNotes()) { toast(MSG.supOnly); return; }
+    const time = String((noteField('time') || {}).value || '').trim();
+    const text = String((noteField('text') || {}).value || '').replace(/\s+/g, ' ').trim();
+    if (time && !NOTE_TIME_RE.test(time)) { noteError('เวลาไม่ถูกต้อง (เช่น 09:00)'); return; }
+    if (!text) { noteError('กรุณาพิมพ์ข้อความของโน้ต'); noteField('text').focus(); return; }
+    if (text.length > NOTE_MAX) { noteError('ข้อความยาวได้ไม่เกิน ' + NOTE_MAX + ' ตัวอักษร'); return; }
+    if (!requireInternet()) return;
+    const ed = noteEd;
+    const alive = sessionAlive();
+    const btn = noteSheetEl.querySelector('[data-note-act="save"]');
+    ed.busy = 'save';
+    ed.error = '';
+    paintNoteSheet();
+    try {
+      await withBusy(btn, 'กำลังบันทึก…', async () => {
+        try {
+          await use('plan').saveNote({ id: ed.id || null, date: ed.date, time, text, baseVersion: ed.baseVersion });
+        } catch (e) {
+          if (!alive() || noteEd !== ed) return;
+          if (e && e.code === 'CONFLICT') { onNoteConflict(e); return; }
+          if (e && (e.code === 'VALIDATION' || e.code === 'FORBIDDEN' || e.code === 'UNKNOWN_ACTION')) { noteError(e.message); return; }
+          if (e && e.name === 'ApiError' && !Api.isTransient(e) && !isSessionError(e)) { noteError(e.message); return; }
+          throw e;
+        }
+        if (!alive() || noteEd !== ed) return;
+        const added = !ed.id;
+        ed.busy = '';
+        closeNoteSheet();
+        toast(added ? '✅ เพิ่มโน้ตแล้ว' : '✅ แก้ไขโน้ตแล้ว');
+      });
+    } finally {
+      if (noteEd === ed) { ed.busy = ''; paintNoteSheet(); }
+    }
+  }
+
+  async function deleteNoteFlow() {
+    if (!noteEd || noteEd.busy || !noteEd.id || !noteSheetOpen()) return;
+    if (!canEditNotes()) { toast(MSG.supOnly); return; }
+    if (!requireInternet()) return;
+    const ed = noteEd;
+    const alive = sessionAlive();
+    const n = dayNotes(ed.date).find(x => x.id === ed.id);
+    const what = n ? noteText(n) : String((noteField('text') || {}).value || '').trim();
+    ed.busy = 'delete';
+    paintNoteSheet();
+    let ok = false;
+    try { ok = await confirmUser(`ลบโน้ต "${what}" ใช่หรือไม่?`, { title: 'ลบโน้ต', okLabel: 'ลบ', danger: true, icon: 'trash' }); }
+    finally { if (noteEd === ed) { ed.busy = ''; paintNoteSheet(); } }
+    if (!ok || !alive() || noteEd !== ed) return;
+    const btn = noteSheetEl.querySelector('[data-note-act="delete"]');
+    ed.busy = 'delete';
+    paintNoteSheet();
+    try {
+      await withBusy(btn, 'กำลังลบ…', async () => {
+        try {
+          await use('plan').deleteNote({ id: ed.id, baseVersion: ed.baseVersion });
+        } catch (e) {
+          if (!alive() || noteEd !== ed) return;
+          if (e && e.code === 'CONFLICT') { onNoteConflict(e); return; }
+          if (e && e.name === 'ApiError' && !Api.isTransient(e) && !isSessionError(e)) { noteError(e.message); return; }
+          throw e;
+        }
+        if (!alive() || noteEd !== ed) return;
+        ed.busy = '';
+        closeNoteSheet();
+        toast('🗑️ ลบโน้ตแล้ว');
+      });
+    } finally {
+      if (noteEd === ed) { ed.busy = ''; paintNoteSheet(); }
+    }
+  }
+
   /* ---------- staff tab ---------- */
+  /** R8: the row's "แก้ชื่อ" under the name — compact to the eye, a 44 px tall touch target. */
+  const RENAME_ROW_BTN = 'inline-flex items-center gap-1 h-11 -my-2 -ml-1.5 px-1.5 rounded-xl font-display text-xs font-medium leading-4 text-brand-700 active:bg-brand-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-400 disabled:opacity-50';
   /** รายชื่อบุคลากร: one list card per group; each row = avatar, name (+ tags) and labelled icon buttons. */
   function renderStaffTab() {
     renderImportCard();
+    // R8: the rename sheet belongs to the Supervisor of a 3.7 server (a role change / rollback closes it)
+    if (renameSheetOpen() && !(renameEd && renameEd.busy) && (!isSup() || !serverHas('notes'))) closeRenameSheet();
     if (!isSup()) return;
     const k = Kit.cls;
     $('staffCountBadge').textContent = state.staff.length + ' คน';
@@ -3681,6 +4020,8 @@
     const action = (act, iconName, word, title, look, hidden) =>
       `<button type="button" data-action="${act}" class="${look}${hidden ? ' hidden' : ''}" title="${esc(title)}" aria-label="${esc(title)}"` +
       `${hidden ? ' disabled aria-hidden="true" style="display:none"' : ''}>${Kit.icon(iconName, 'w-5 h-5')}<span>${word}</span></button>`;
+    // R8: renameStaff comes with Code.gs 3.7, the release that also announces 'notes' (a 3.6 server: no แก้ชื่อ)
+    const renameOn = serverHas('notes');
     // the Supervisor's row keeps the columns of the others: an empty slot where the delete button would be (Minor 4)
     const slot = `<span class="inline-block min-w-[52px] h-12" aria-hidden="true"></span>`;
     const block = (title, list) =>
@@ -3692,9 +4033,12 @@
           return `<div class="staff-item flex items-center gap-3 pl-4 pr-2 py-2 min-h-[64px]" data-staff="${esc(s.name)}" data-group="${s.group}">` +
             Kit.avatar(s.name, 'sm') +
             `<div class="min-w-0 flex-1"><p class="text-sm font-medium leading-6 text-ink-900 break-words">${esc(s.name)}</p>` +
-            (isSupRow || mine ? `<p class="flex flex-wrap gap-1 mt-0.5">` +
+            // R8 (R8-SPEC §3): "แก้ชื่อ" under the name (a 44 px tall target; the row's action columns stay as they were)
+            (isSupRow || mine || renameOn ? `<p class="flex flex-wrap items-center gap-x-1 gap-y-0.5">` : '') +
               (isSupRow ? `<span class="${k.pill} ${k.pillPending}">${Kit.icon('crown', 'w-3.5 h-3.5')}Supervisor</span>` : '') +
-              (mine ? `<span class="${k.tagBrand}">คุณ</span>` : '') + '</p>' : '') +
+              (mine ? `<span class="${k.tagBrand}">คุณ</span>` : '') +
+              (renameOn ? `<button type="button" data-action="rename" class="${RENAME_ROW_BTN}" title="${esc('แก้ชื่อ ' + s.name)}" aria-label="${esc('แก้ชื่อ ' + s.name)}">` +
+              `${Kit.icon('pencil', 'w-3.5 h-3.5')}<span>แก้ชื่อ</span></button>` : '') + (isSupRow || mine || renameOn ? '</p>' : '') +
             `</div>` +
             `<div class="flex items-center shrink-0">` +
               // every action names the person; "ย้าย" says where to; delete is neutral until its danger confirmation
@@ -3814,9 +4158,10 @@
         `</div></div>`;
     }).join(''));
 
-    // absent people first (the count of the day), then partial-day absences with their time only (FIX-CL CL-10: the picture
-    // is posted outside the app — a neutral "ลาบางช่วง", never the health-related type; pending requests are not leave days
-    // and are not listed at all)
+    // absent people first (the count of the day), then partial-day absences: R8 (owner's choice 2026-12-03, R8-SPEC §5) the
+    // leave TYPE ("ลาหาหมอตอนเช้า" / "ลาหาหมอตอนบ่าย") with its time — before, the picture said a neutral "ลาบางช่วง" on
+    // purpose (FIX-CL CL-10); the app's other screens keep their wording. Pending requests are not leave days and are not
+    // listed at all
     const lines = leaveLines(date);
     // one table row per person (owner, 3.1.1): the status stands right after the names, in one aligned column, as plain
     // coloured text (no pill); #resultLeaves is display:table. In a narrow preview the status wraps inside its cell.
@@ -3825,13 +4170,25 @@
       `<span style="display:table-cell; vertical-align:top; padding:2px 0; font-weight:600; color:${color};">${esc(text)}</span></div>`;
     setHtml($('resultLeaves'), lines.absent.length + lines.partial.length
       ? lines.absent.map(l => imgLine(l, '#B32A45', l.type + (l.rank ? ` (คนที่ ${l.rank})` : ''), '')).join('') +
-        lines.partial.map(l => imgLine(l, '#116C99', 'ลาบางช่วง' + (l.info.timeText ? ' ' + l.info.timeText : ''), 'partial')).join('')
+        lines.partial.map(l => imgLine(l, '#116C99', l.type + (l.info.timeText ? ' ' + l.info.timeText : ''), 'partial')).join('')
       : `<span style="color:#475569;">${esc(withDay('ไม่มีรายการลา', date))}</span>`);
 
+    // R8 (R8-SPEC §4): the remark area lists the day's notes ("09:00 เคส VIP มา IPD"; untimed ones without a time) followed by
+    // the day's remark; hidden when there are neither
     const rv = (state.user ? viewRemark(date) : '').trim();
+    const notes = state.user ? dayNotes(date) : [];
     const rc = $('resultRemarkContainer');
-    $('resultRemarkText').textContent = rv;
-    rc.style.display = rv ? 'block' : 'none';
+    const rn = $('resultNotes');
+    if (rn) {
+      setHtml(rn, notes.map(n => `<p data-img-note style="margin:0 0 2px 0; font-size:14px; font-weight:500; line-height:23px; color:#1A2C63; overflow-wrap:anywhere; word-break:break-word;">` +
+        (n.time ? `<span data-img-note-time style="font-weight:700;">${esc(n.time)}</span> ` : '') + `${esc(n.text)}</p>`).join(''));
+      rn.style.display = notes.length ? 'block' : 'none';
+    }
+    const rt = $('resultRemarkText');
+    rt.textContent = rv;
+    rt.style.display = rv ? '' : 'none';
+    rt.style.marginTop = rv && notes.length ? '6px' : '0';
+    rc.style.display = rv || notes.length ? 'block' : 'none';
     fitCapturePreview();
   }
 
@@ -4457,7 +4814,9 @@
     const group = checked && checked.value === 'backup' ? 'backup' : 'regular';
     const alive = sessionAlive();
     await withBusy($('addStaffBtn'), 'กำลังเพิ่ม…', async () => {
-      const res = await userCall('addStaff', { name, group, password: pass });
+      let res;
+      try { res = await userCall('addStaff', { name, group, password: pass }); }
+      catch (e) { if (offerPendingRename(e)) return; throw e; }   // R8 fix round 1: a stopped rename holds that name
       if (!alive()) return;
       applyStaffResult(res);
       $('newStaffName').value = '';
@@ -4475,6 +4834,7 @@
     if (!isSup()) { toast(MSG.supOnly); return; }
     if (!state.staff.some(s => s.name === name)) return;
     switch (btn.dataset.action) {
+      case 'rename': if (serverHas('notes')) openRenameSheet(name); else toast('⚠️ ' + MSG.updateCodeGs); break;   // R8 (Code.gs 3.7)
       case 'reset-password': spawn(() => resetPasswordFlow(name), WRITE); break;
       case 'move': spawn(() => moveStaffFlow(name), WRITE); break;
       case 'delete': spawn(() => deleteStaffFlow(name), WRITE); break;
@@ -4520,7 +4880,9 @@
     let base = null, deleted = false;
     await staffOp(async () => {
       base = draftBase();
-      const res = await userCall('deleteStaff', { name });
+      let res;
+      try { res = await userCall('deleteStaff', { name }); }
+      catch (e) { if (offerPendingRename(e)) return; throw e; }   // R8 fix round 1: that person's rename stopped half-way
       if (!alive()) return;
       // the server removes the name from today's and future days only; a past day keeps it (history)
       if (state.draft && state.draft.date >= U.todayStr()) removeFromDraft(name);
@@ -4532,6 +4894,488 @@
     if (!deleted) return;
     await refresh({ restart: true });   // pull the cleaned future stations/leaves
     rebaseDraft(name, base);
+  }
+
+  /* ---------- R8: แก้ชื่อ (R8-SPEC §3) — renameStaff {from, to}, Supervisor ---------- */
+  /*
+   * A bottom sheet with the name prefilled, the hints of "เพิ่มรายชื่อ" (Utils.validateName, "มีชื่อนี้ในระบบแล้ว"), a one-tap
+   * ลบ "(Trainee)" ออก when the name ends with "(Trainee)" and the login note; a confirmation ("เปลี่ยนชื่อ A เป็น B ?" + fix
+   * round 1 m3: it may take about half a minute, do it at a quiet hour) before the request; the sheet stays busy-locked while
+   * it runs (no second submit, no closing). The server rewrites every stored occurrence of the name; the renamed person's
+   * sessions end (they log in with the new name and their old password). After success: toast, the name follows locally
+   * (draft, loaded days and leaves, requests, chat draft, the name inside the stored drafts), the days and leaves outside the
+   * selected date's window are dropped and everything is fetched again. The Supervisor renaming themself stays signed in: the
+   * answer carries a new token and user (as changePassword's) and what this device keeps under the old name follows the new
+   * one (session, offline copy, persisted domains, drafts).
+   * Fix round 1 (m2): a rename that stopped half-way (RENAME_INCOMPLETE / RENAME_PENDING, or any server failure that is not
+   * a refusal) says so in plain Thai with a one-tap ทำต่อให้เสร็จ that repeats renameStaff {from, to} (the server converges).
+   */
+  const TRAINEE_TAG_RE = /\s*\(\s*trainee\s*\)\s*$/i;
+  /** Refusals of renameStaff that are answers about the request itself (shown as the server says; nothing half-done). */
+  const RENAME_REFUSALS = ['VALIDATION', 'NOT_FOUND', 'FORBIDDEN', 'UNKNOWN_ACTION', 'CONFLICT', 'LOCKED', 'RATE_LIMITED', 'NOT_CONFIGURED', 'BAD_DEPLOYMENT'];
+  const RENAME_SLOW_NOTE = 'การเปลี่ยนชื่ออาจใช้เวลาถึงประมาณครึ่งนาที ระหว่างนั้นคนอื่นอาจต้องรอสักครู่ — ควรทำช่วงที่มีคนใช้งานน้อย';
+  /** The open rename sheet: {from, busy, error, touched, pending: {from, to} | null} | null. */
+  let renameEd = null;
+  let renameSheetEl = null;
+
+  function ensureRenameSheet() {
+    if (renameSheetEl && renameSheetEl.isConnected) return renameSheetEl;
+    const el = document.createElement('div');
+    el.className = Kit.cls.sheetWrap + ' md:p-4';
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-modal', 'true');
+    el.setAttribute('aria-labelledby', 'renameSheetTitle');
+    el.dataset.renameSheet = '';
+    el.addEventListener('click', onRenameSheetClick);
+    el.addEventListener('input', () => { if (renameEd && !renameEd.busy) { renameEd.touched = true; renameEd.error = ''; } paintRenameSheet(); });
+    el.addEventListener('keydown', e => {
+      if (e.defaultPrevented || e.key !== 'Enter' || !e.target || !e.target.matches || !e.target.matches('[data-rename-in]')) return;
+      e.preventDefault();
+      spawn(saveRenameFlow, WRITE);
+    });
+    document.body.appendChild(el);
+    renameSheetEl = el;
+    return el;
+  }
+  function renameSheetOpen() { return !!renameSheetEl && Kit.sheet.isOpen(renameSheetEl); }
+  function closeRenameSheet() { if (renameSheetOpen()) Kit.sheet.close(renameSheetEl, 'api'); renameEd = null; }
+  function renameInput() { return renameSheetEl ? renameSheetEl.querySelector('[data-rename-in]') : null; }
+
+  /** opts.pending {from, to}: the sheet of a stopped rename (ทำต่อให้เสร็จ; `name` may be a deleted account then). */
+  function openRenameSheet(name, opts) {
+    if (!isSup()) { toast(MSG.supOnly); return; }
+    const pend = opts && opts.pending && typeof opts.pending.from === 'string' && typeof opts.pending.to === 'string' ? opts.pending : null;
+    if (!pend && !state.staff.some(s => s.name === name)) return;
+    const k = Kit.cls;
+    const el = ensureRenameSheet();
+    const self = name === myName();
+    renameEd = { from: name, busy: false, error: '', touched: false, pending: pend ? { from: pend.from, to: pend.to } : null };
+    el.dataset.renameSheet = self ? 'self' : 'other';
+    el.dataset.from = name;
+    el.innerHTML = `<div class="uk-safe-b ${k.sheetFrame}" data-sheet-panel><div class="${k.sheetGrabber}" aria-hidden="true"></div>` +
+      `<div class="${k.sheetHead}"><h2 id="renameSheetTitle" class="flex-1 min-w-0 outline-none ${k.sheetTitle}" data-sheet-title tabindex="-1">แก้ชื่อ</h2>` +
+      `<button type="button" class="${k.iconBtn}" data-sheet-close aria-label="ปิด">${Kit.icon('chevron-down', 'w-5 h-5')}</button></div>` +
+      `<div class="${k.sheetScroll}">` +
+        `<p class="${k.dialogDetail}" data-rename-from>${Kit.avatar(name, 'sm')}<span class="min-w-0"><span class="block ${k.textCaption}">ชื่อเดิม</span>` +
+          `<span class="block ${k.dialogDetailTitle}">${esc(name)}</span></span></p>` +
+        `<div class="space-y-1"><label class="${k.label}" for="renameInput">ชื่อใหม่</label>` +
+          `<input type="text" id="renameInput" maxlength="60" autocomplete="off" class="${k.input}" data-rename-in value="${esc(name)}" aria-describedby="renameHint">` +
+          `<p id="renameHint" class="${k.fieldError} hidden" role="alert" data-rename-hint></p></div>` +
+        `<button type="button" class="${k.btn} ${k.btnSecondary} w-full hidden" data-rename-act="strip">ลบ "(Trainee)" ออก</button>` +
+        `<p class="${k.note}" data-rename-note>${Kit.icon('info', 'w-5 h-5 shrink-0 mt-0.5 text-accent-700')}<span class="min-w-0">` +
+          (self ? 'ชื่อนี้ใช้เข้าสู่ระบบ — ครั้งต่อไปให้เลือกชื่อใหม่ตอนเข้าสู่ระบบ (รหัสผ่านเดิม) · เครื่องนี้ยังอยู่ในระบบต่อ'
+            : 'ชื่อนี้ใช้เข้าสู่ระบบ — แจ้งเจ้าตัวให้เลือกชื่อใหม่ตอนเข้าสู่ระบบ (รหัสผ่านเดิม)') + `</span></p>` +
+        `<p class="${k.banner} ${k.bannerInfo} hidden" role="status" aria-live="polite" data-rename-busy>${Kit.icon('clock', 'w-4 h-4 shrink-0 mt-0.5')}` +
+          `<span class="min-w-0">กำลังเปลี่ยนชื่อในทุกส่วนของระบบ — อาจใช้เวลาถึงประมาณครึ่งนาที กรุณารอจนเสร็จ</span></p>` +
+        `<div class="${k.banner} ${k.bannerWarn} hidden flex-wrap" role="alert" data-rename-incomplete></div>` +
+        `<p class="${k.fieldError} hidden" role="alert" data-rename-error></p>` +
+      `</div>` +
+      `<div class="${k.sheetActions}"><button type="button" class="${k.btn} ${k.btnSecondary} flex-1" data-sheet-close>ยกเลิก</button>` +
+      `<button type="button" class="${k.btn} ${k.btnPrimary} flex-1" data-rename-act="save">บันทึกชื่อใหม่</button></div></div>`;
+    paintRenameSheet();
+    // fix round 1 (m3): Escape / backdrop do nothing while the rename runs
+    Kit.sheet.open(el, { initialFocus: '[data-sheet-title]', onClose: () => { renameEd = null; },
+      onRequestClose: () => { if (!(renameEd && renameEd.busy)) closeRenameSheet(); } });
+  }
+
+  /**
+   * R8 fix round 1 (review m1 / m2): addStaff / deleteStaff (/ importLocal) refused with RENAME_PENDING (VALIDATION {from, to}):
+   * the server's message as a toast and the rename sheet of that stopped rename with ทำต่อให้เสร็จ. → true when handled.
+   */
+  function offerPendingRename(e) {
+    const d = e && e.details && typeof e.details === 'object' ? e.details : null;
+    if (!e || e.code !== 'VALIDATION' || !d || typeof d.from !== 'string' || !d.from || typeof d.to !== 'string' || !d.to) return false;
+    if (!isSup() || !serverHas('notes')) return false;
+    toast(e.message || 'การเปลี่ยนชื่อครั้งก่อนยังไม่เสร็จ', ERROR_TOAST_MS, { error: true });
+    openRenameSheet(d.from, { pending: { from: d.from, to: d.to } });
+    return true;
+  }
+
+  /** The hint of the typed name (the texts of "เพิ่มรายชื่อ") — '' when it can be sent. */
+  function renameHint(from, raw) {
+    const err = U.validateName(raw);
+    if (err) return err;
+    const to = U.normalizeName(raw);
+    if (to === from) return 'ชื่อใหม่ยังเหมือนชื่อเดิม';
+    if (state.staff.some(s => s.name === to)) return 'มีชื่อนี้ในระบบแล้ว';
+    return '';
+  }
+  function paintRenameSheet() {
+    if (!renameSheetEl || !renameEd) return;
+    const ed = renameEd;
+    const inp = renameInput();
+    const raw = inp ? inp.value : '';
+    const strip = renameSheetEl.querySelector('[data-rename-act="strip"]');
+    if (strip) strip.classList.toggle('hidden', !TRAINEE_TAG_RE.test(raw) || !raw.replace(TRAINEE_TAG_RE, '').trim());
+    const hint = renameSheetEl.querySelector('[data-rename-hint]');
+    const h = ed.touched && !ed.pending ? renameHint(ed.from, raw) : '';
+    if (hint) { setHtml(hint, h ? Kit.icon('alert-triangle', 'w-4 h-4 shrink-0 mt-0.5') + `<span>${esc(h)}</span>` : ''); hint.classList.toggle('hidden', !h); }
+    if (inp) inp.setAttribute('aria-invalid', h ? 'true' : 'false');
+    const err = renameSheetEl.querySelector('[data-rename-error]');
+    if (err) { setHtml(err, ed.error ? Kit.icon('alert-triangle', 'w-4 h-4 shrink-0 mt-0.5') + `<span>${esc(ed.error)}</span>` : ''); err.classList.toggle('hidden', !ed.error); }
+    const busyLine = renameSheetEl.querySelector('[data-rename-busy]');
+    if (busyLine) busyLine.classList.toggle('hidden', ed.busy !== 'run');
+    const inc = renameSheetEl.querySelector('[data-rename-incomplete]');
+    if (inc) {
+      const p = ed.pending;
+      setHtml(inc, p ? `${Kit.icon('alert-triangle', 'w-4 h-4 shrink-0 mt-0.5')}<span class="min-w-0 flex-1 basis-48" data-rename-incomplete-text>` +
+        `${esc('การแก้ชื่อ ' + p.from + ' → ' + p.to + ' ยังไม่เสร็จ — กด ทำต่อให้เสร็จ (ข้อมูลไม่เสียหาย)')}</span>` +
+        `<button type="button" class="${Kit.cls.btn} ${Kit.cls.btnSun} ${Kit.cls.btnCompact} shrink-0 ml-auto" data-rename-act="finish">ทำต่อให้เสร็จ</button>` : '');
+      inc.classList.toggle('hidden', !p);
+      inc.dataset.from = p ? p.from : '';
+      inc.dataset.to = p ? p.to : '';
+    }
+    renameSheetEl.querySelectorAll('[data-rename-act], [data-sheet-close]').forEach(b => { if (b.dataset.busy !== '1') b.disabled = !!ed.busy; });
+    if (inp) inp.readOnly = !!ed.busy;
+  }
+  function onRenameSheetClick(e) {
+    const t = e.target && e.target.closest ? e.target.closest('[data-rename-act], [data-sheet-close]') : null;
+    if (!t || t.disabled) return;
+    if (t.hasAttribute('data-sheet-close')) { if (!(renameEd && renameEd.busy)) closeRenameSheet(); return; }
+    if (t.dataset.renameAct === 'strip') {
+      const inp = renameInput();
+      if (!inp || !renameEd) return;
+      inp.value = inp.value.replace(TRAINEE_TAG_RE, '').trim();
+      renameEd.touched = true;
+      renameEd.error = '';
+      paintRenameSheet();
+      try { inp.focus(); } catch (er) { /* ignore */ }
+    } else if (t.dataset.renameAct === 'save') spawn(saveRenameFlow, WRITE);
+    else if (t.dataset.renameAct === 'finish') spawn(finishRenameFlow, WRITE);
+  }
+
+  /**
+   * Fix round 1 (m2): {from, to} of a rename that stopped half-way, read from a refusal of renameStaff — the server's
+   * RENAME_INCOMPLETE / RENAME_PENDING (details {from, to}; also as details.code / details.reason of another code), or any
+   * failure that is not a refusal about the request itself (e.g. SERVER_ERROR: the run may have stopped part-way — a repeat
+   * of the same {from, to} finishes it). null when the error says nothing of the kind.
+   */
+  function renameIncomplete(e, from, to) {
+    if (!e || e.name !== 'ApiError' || Api.isTransient(e) || isSessionError(e)) return null;
+    const d = e.details && typeof e.details === 'object' ? e.details : {};
+    const src = d.pending && typeof d.pending === 'object' ? d.pending : d;
+    const f = typeof src.from === 'string' && src.from ? src.from : '', t = typeof src.to === 'string' && src.to ? src.to : '';
+    const tag = [e.code, d.code, d.reason, d.key].map(x => String(x || '')).join(' ');
+    if (/RENAME_(INCOMPLETE|PENDING)/.test(tag) || d.pending) {
+      if (f && t) return { from: f, to: t };
+      return /RENAME_INCOMPLETE/.test(tag) ? { from, to } : null;
+    }
+    // Code.gs 3.7: RENAME_PENDING is VALIDATION {from, to} (the rename to repeat first); no other rename refusal carries both
+    if (e.code === 'VALIDATION' && f && t) return { from: f, to: t };
+    if (RENAME_REFUSALS.indexOf(e.code) >= 0) return null;
+    return { from, to };
+  }
+
+  /** renameStaff {from, to} with the sheet busy-locked; → the answer, or null (the sheet shows why). */
+  async function runRename(ed, from, to, alive) {
+    const self = from === myName();
+    let res = null, failure = null, relogin = null;
+    ed.busy = 'run';
+    ed.error = '';
+    paintRenameSheet();
+    if (self) ui.renameSelfInFlight++;
+    try {
+      await withBusy(renameSheetEl.querySelector(ed.pending ? '[data-rename-act="finish"]' : '[data-rename-act="save"]'), 'กำลังเปลี่ยนชื่อ…', async () => {
+        await staffOp(async () => {
+          try {
+            res = await userCall('renameStaff', { from, to }, {
+              // a self-rename whose answer was lost: its retry carries the old (dead) token → AUTH_REQUIRED (onSessionError)
+              onRetry: () => { if (self) ui.renameSelfRetried = true; toast(MSG.retrying, 4000); }
+            });
+          } catch (e) {
+            failure = e;
+            if (!alive() || renameEd !== ed) return;
+            const inc = renameIncomplete(e, from, to);
+            if (inc) {
+              ed.pending = inc;
+              // the account itself already carries the new name: this device's token is dead — log in again, then finish
+              if (self && e.details && e.details.accountRenamed === true) { lsSet(RENAME_RESUME_KEY, JSON.stringify(inc)); relogin = inc; }
+              return;
+            }
+            if (e && e.name === 'ApiError' && !Api.isTransient(e) && !isSessionError(e)) {
+              ed.error = e.message || 'เปลี่ยนชื่อไม่สำเร็จ';   // collisions etc.: the server's message, the sheet stays open
+              if (e.code === 'NOT_FOUND' || e.code === 'FORBIDDEN') spawn(() => refresh({ restart: true }));
+              return;
+            }
+            throw e;
+          }
+        });
+      });
+    } finally {
+      const retried = ui.renameSelfRetried;
+      ui.renameSelfRetried = false;
+      if (self) ui.renameSelfInFlight = Math.max(0, ui.renameSelfInFlight - 1);
+      const held = ui.renameAuthHeld;
+      if (!ui.renameSelfInFlight) ui.renameAuthHeld = null;
+      if (renameEd === ed) { ed.busy = false; paintRenameSheet(); }
+      if (relogin && state.session) {
+        const m = 'การแก้ชื่อของคุณยังไม่เสร็จ — เข้าสู่ระบบด้วยชื่อใหม่ "' + relogin.to + '" (รหัสผ่านเดิม) แล้วกด ทำต่อให้เสร็จ';
+        closeRenameSheet();
+        doLogout();
+        showLoginError(m, 'renamed');
+        toast(m, 6000);
+      }
+      // m4: a session refusal held while the own rename ran — the rename answered: it was the old token (dropped); the rename
+      // failed: the session is really gone (after a retry / a transient failure the rename itself may have gone through)
+      else if (held && !res && !ui.renameSelfInFlight && state.session) {
+        if (retried || (failure && (Api.isTransient(failure) || isSessionError(failure)))) ui.renameSelfRetried = true;
+        try { onSessionError(held); } finally { ui.renameSelfRetried = false; }
+      }
+    }
+    return res;
+  }
+
+  async function saveRenameFlow() {
+    const ed = renameEd;
+    if (!ed || ed.busy || !renameSheetOpen()) return;
+    if (!isSup()) { toast(MSG.supOnly); return; }
+    const raw = (renameInput() || {}).value || '';
+    ed.touched = true;
+    const h = renameHint(ed.from, raw);
+    if (h) { ed.error = ''; paintRenameSheet(); try { renameInput().focus(); } catch (er) { /* ignore */ } return; }
+    const to = U.normalizeName(raw);
+    if (!requireInternet()) return;
+    const alive = sessionAlive();
+    const from = ed.from;
+    ed.busy = 'ask';
+    paintRenameSheet();
+    let ok = false;
+    try { ok = await confirmUser(`เปลี่ยนชื่อ ${from} เป็น ${to} ?\n${RENAME_SLOW_NOTE}`, { title: 'แก้ชื่อ', okLabel: 'เปลี่ยนชื่อ', icon: 'pencil' }); }
+    finally { if (renameEd === ed) { ed.busy = false; paintRenameSheet(); } }
+    if (!ok || !alive() || renameEd !== ed) return;
+    ed.pending = null;
+    const res = await runRename(ed, from, to, alive);
+    if (!res || !alive()) return;
+    await applyRename(from, typeof res.name === 'string' && res.name ? res.name : to, res, from === myName());
+  }
+
+  /** Fix round 1 (m2): ทำต่อให้เสร็จ — the same renameStaff {from, to} again (one tap; the server finishes the stopped run). */
+  async function finishRenameFlow() {
+    const ed = renameEd;
+    if (!ed || ed.busy || !ed.pending || !renameSheetOpen()) return;
+    if (!isSup()) { toast(MSG.supOnly); return; }
+    if (!requireInternet()) return;
+    const alive = sessionAlive();
+    const p = ed.pending;
+    const res = await runRename(ed, p.from, p.to, alive);
+    if (!res || !alive()) return;
+    await applyRename(p.from, typeof res.name === 'string' && res.name ? res.name : p.to, res, p.from === myName());
+  }
+
+  /** After a successful renameStaff: session (self), local data, device storage, staff list, toast, full refresh. */
+  async function applyRename(from, to, res, selfAsked) {
+    const self = res.self === true || (selfAsked && res.self !== false);
+    closeRenameSheet();
+    renameLocally(from, to);
+    if (self && typeof res.token === 'string' && res.token) {
+      const user = Object.assign({}, state.user, res.user && typeof res.user === 'object' ? res.user : {}, { name: to });
+      state.session = { token: res.token, name: to, expiresAt: res.expiresAt || (state.session && state.session.expiresAt) };
+      saveSession(state.session);
+      Api.setToken(res.token);
+      ui.auditFailed = {};
+      ui.staffSeq++;
+      applyServerInfo(user, typeof res.supervisor === 'string' ? res.supervisor : to, res.staff);
+    }
+    moveDeviceStorage(from, to, self);
+    applyStaffResult({ supervisor: typeof res.supervisor === 'string' ? res.supervisor : state.supervisor, staff: res.staff });
+    toast(self ? `✏️ เปลี่ยนชื่อของคุณเป็น "${to}" แล้ว — ครั้งต่อไปเข้าสู่ระบบด้วยชื่อใหม่ (รหัสผ่านเดิม)`
+      : `✏️ เปลี่ยนชื่อ "${from}" เป็น "${to}" แล้ว — แจ้งเจ้าตัวให้เข้าสู่ระบบด้วยชื่อใหม่`, 4000);
+    await afterRename([{ from, to }], { self });
+  }
+
+  /**
+   * Fix round 1 (m6): what every device does after a rename it made or heard of (the heartbeat's rename mark): the names held
+   * in the Supervisor's stored drafts are rewritten (renameStoredDrafts), the features drop what they keep under names
+   * (core.emit('rename') — chat, roster, plan settings, QC), the days and leaves outside the selected date's window are
+   * dropped and every range is fetched again (the server rewrote the names everywhere and bumped every version).
+   * pairs: [{from, to}] in the order they happened.
+   */
+  async function afterRename(pairs, opts) {
+    const o = opts || {};
+    const list = (pairs || []).filter(p => p && typeof p.from === 'string' && p.from && typeof p.to === 'string' && p.to && p.from !== p.to);
+    if (!state.session || (!list.length && !o.refetchOnly)) return;
+    const self = !!o.self;
+    // the device that made the rename: the new rename mark of the next heartbeat is only recorded (nothing to do twice)
+    if (!o.heard) ui.renameMark = null;
+    list.forEach(p => renameStoredDrafts(p.from, p.to));
+    state.audit = {};
+    const w = windowFor(state.selectedDate);
+    Object.keys(state.days).forEach(d => { if (d < w.from || d > w.to) delete state.days[d]; });
+    Object.keys(state.leaves).forEach(d => { if (d < w.from || d > w.to) delete state.leaves[d]; });
+    state.loaded.length = 0;
+    ui.windowVersions = {};
+    persistCache();
+    list.forEach(p => emit('rename', { from: p.from, to: p.to, self: self && list.length === 1 }));
+    if (!list.length && o.dropped) emit('rename', { from: '', to: '', self: false });   // drafts were dropped: read again
+    render();
+    await refresh({ restart: true });
+  }
+
+  /**
+   * Fix round 1 (m6): the heartbeat of Code.gs 3.7 ends versions.chat with "~<mark>", a new mark after every rename. A change
+   * seen by a device that did not make the rename is handled once the answer's staff list is applied (fetchChunk).
+   */
+  function noteRenameMark(v) {
+    if (typeof v !== 'string' || !state.session || !serverHas('notes')) return;
+    const m = /~([0-9a-f]{1,40})$/.exec(v);
+    const mark = m ? m[1] : '';
+    if (ui.renameMark === null) { ui.renameMark = mark; return; }
+    if (mark === ui.renameMark) return;
+    ui.renameMark = mark;
+    if (!ui.renameHeard) ui.renameHeard = { prev: state.staff.map(x => x.name) };
+  }
+  /**
+   * A rename made on another device, known from the rename mark (noteRenameMark): when exactly one active name left the list
+   * and one came in with that answer, that is the rename — the name follows here as on the device that made it
+   * (afterRename). Otherwise (a deleted person was renamed, several changes at once) no pair can be told: the named drafts
+   * that still hold a name that left the list are dropped (the server would refuse to save them; toast), and everything is
+   * fetched again.
+   */
+  async function onRenameHeard(prev) {
+    if (!state.session || !Array.isArray(prev)) return;
+    const now = state.staff.map(x => x.name);
+    const removed = prev.filter(n => now.indexOf(n) < 0), added = now.filter(n => prev.indexOf(n) < 0);
+    const pair = removed.length === 1 && added.length === 1 ? { from: removed[0], to: added[0] } : null;
+    if (pair) {
+      renameLocally(pair.from, pair.to);
+      persistCache();
+      await afterRename([pair], { heard: true });
+      return;
+    }
+    const dropped = removed.length ? dropNamedDrafts(removed) : 0;
+    if (dropped) toast('ร่างที่ยังไม่บันทึกบางส่วนถูกล้าง เพราะมีการเปลี่ยนชื่อพนักงาน', 5000);
+    await afterRename([], { heard: true, refetchOnly: true, dropped: dropped > 0 });
+  }
+  /** The current user's named drafts (NAMED_DRAFTS) that hold one of `names` (a whole value or a key): removed. → how many. */
+  function dropNamedDrafts(names) {
+    const me = myName();
+    if (!me) return 0;
+    const prefix = DRAFT_PREFIX + me + ':';
+    const holds = v => (typeof v === 'string' ? names.indexOf(v) >= 0 : Array.isArray(v) ? v.some(holds)
+      : v && typeof v === 'object' ? Object.keys(v).some(k => names.indexOf(k) >= 0 || holds(v[k])) : false);
+    const keys = [];
+    try { for (let i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i)); } catch (e) { return 0; }
+    let n = 0;
+    keys.forEach(k => {
+      if (typeof k !== 'string' || k.indexOf(prefix) !== 0 || !NAMED_DRAFTS.test(k.slice(prefix.length))) return;
+      const v = lsGetJson(k);
+      if (v !== null && holds(v)) { lsRemove(k); n++; }
+    });
+    return n;
+  }
+
+  /**
+   * Fix round 1 (m2): a self-rename that stopped after the account itself was renamed (RENAME_INCOMPLETE accountRenamed) — the
+   * old token is dead: the pair is kept on the device and the Supervisor, once logged in with the new name, gets the rename
+   * sheet with ทำต่อให้เสร็จ (handleLogin).
+   */
+  const RENAME_RESUME_KEY = 'ipd_rename_resume';
+  function maybeResumeRename() {
+    const p = lsGetJson(RENAME_RESUME_KEY);
+    if (!p || typeof p !== 'object' || typeof p.from !== 'string' || typeof p.to !== 'string') { if (p) lsRemove(RENAME_RESUME_KEY); return; }
+    if (!state.session || !isSup() || myName() !== p.to || !serverHas('notes')) return;
+    lsRemove(RENAME_RESUME_KEY);
+    openRenameSheet(p.to, { pending: { from: p.from, to: p.to } });
+  }
+
+  /** The name follows at once in what this device holds (the next fetch brings the server's copy anyway). */
+  function renameLocally(from, to) {
+    const swap = n => (n === from ? to : n);
+    const swapSlots = a => { const out = {}; Object.keys(a || {}).forEach(k => { out[k] = Array.isArray(a[k]) ? a[k].map(swap) : a[k]; }); return out; };
+    if (state.draft) {
+      state.draft.assignments = swapSlots(state.draft.assignments);
+      // the saved day the draft started from holds the new name on the server too (the rename keeps day versions)
+      const b = state.draft.base;
+      if (b && b.assignments) state.draft.base = Object.freeze(Object.assign({}, b, { assignments: Object.freeze(swapSlots(b.assignments)) }));
+    }
+    if (state.clipboard && state.clipboard.assignments) state.clipboard.assignments = swapSlots(state.clipboard.assignments);
+    Object.keys(state.days).forEach(date => {
+      const d = state.days[date];
+      if (!d || !d.assignments) return;
+      d.assignments = swapSlots(d.assignments);
+      if (d.updatedBy === from) d.updatedBy = to;
+    });
+    const fix = l => {
+      const o = Object.assign({}, l);
+      ['staff', 'recordedBy', 'decidedBy'].forEach(k => { if (o[k] === from) o[k] = to; });
+      return o;
+    };
+    Object.keys(state.leaves).forEach(date => {
+      const map = state.leaves[date];
+      if (!map || !(from in map)) {
+        if (map) Object.keys(map).forEach(n => { const l = map[n]; if (l && (l.recordedBy === from || l.decidedBy === from)) map[n] = fix(l); });
+        return;
+      }
+      const next = nameMap();
+      Object.keys(map).forEach(n => { next[swap(n)] = fix(map[n]); });
+      state.leaves[date] = next;
+    });
+    if (state.requests.some(l => l.staff === from || l.recordedBy === from || l.decidedBy === from)) {
+      ui.requestsSeq++;
+      setRequests(state.requests.map(fix));
+    }
+    if (state.supervisor === from) state.supervisor = to;
+    ui.loginUsers = ui.loginUsers.map(u => (u && u.name === from ? Object.assign({}, u, { name: to }) : u));
+  }
+
+  /**
+   * What this device keeps under the old name follows the new one: for oneself the persisted domains (ipd_dom:*, kept per
+   * user) and every draft (ipd_draft:<user>:*); for anybody the current user's chat draft with that person (chat:<name>).
+   * The session and the offline copy are written again by the caller (saveSession / persistCache).
+   */
+  function moveDeviceStorage(from, to, self) {
+    const keys = [];
+    try { for (let i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i)); } catch (e) { return; }
+    const move = (k, nk) => { const v = lsGet(k); if (v === null) return; if (lsGet(nk) === null) lsSet(nk, v); lsRemove(k); };
+    keys.forEach(k => {
+      if (typeof k !== 'string') return;
+      if (self && k.indexOf(DOM_PREFIX) === 0) {
+        const s = lsGetJson(k);
+        if (s && typeof s === 'object' && s.user === from) { s.user = to; lsSet(k, JSON.stringify(s)); }
+      } else if (self && k.indexOf(DRAFT_PREFIX + from + ':') === 0) {
+        move(k, DRAFT_PREFIX + to + ':' + k.slice((DRAFT_PREFIX + from + ':').length));
+      }
+    });
+    const me = myName();
+    if (me) move(DRAFT_PREFIX + me + ':chat:' + from, DRAFT_PREFIX + me + ':chat:' + to);
+  }
+
+  /**
+   * Fix round 1 (m6): the Supervisor's stored drafts (ipd_draft:<me>:roster:* / duties:* / plan-settings:* / qc:*) hold staff
+   * names in their content: every string that IS the old name (whole value, never a part of one) and every object key equal
+   * to it is replaced — by structure, like the server. A key that already exists under the new name keeps its own value. The
+   * features read the drafts again on core.emit('rename'). Drafts of free text (chat, problem reports) are never touched.
+   */
+  const NAMED_DRAFTS = /^(roster|duties|plan-settings|qc):/;
+  function renameStoredDrafts(from, to) {
+    const me = myName();
+    if (!me) return;
+    const prefix = DRAFT_PREFIX + me + ':';
+    const swap = v => {
+      if (typeof v === 'string') return v === from ? to : v;
+      if (Array.isArray(v)) return v.map(swap);
+      if (v && typeof v === 'object') {
+        const out = {};
+        Object.keys(v).forEach(k => {
+          const nk = k === from ? to : k;
+          if (nk !== k && Object.prototype.hasOwnProperty.call(v, nk)) return;   // the new name's own entry wins
+          out[nk] = swap(v[k]);
+        });
+        return out;
+      }
+      return v;
+    };
+    const keys = [];
+    try { for (let i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i)); } catch (e) { return; }
+    keys.forEach(k => {
+      if (typeof k !== 'string' || k.indexOf(prefix) !== 0 || !NAMED_DRAFTS.test(k.slice(prefix.length))) return;
+      const raw = lsGet(k);
+      if (raw === null || raw.indexOf(JSON.stringify(from).slice(1, -1)) < 0) return;   // the name is not in it at all
+      let v;
+      try { v = JSON.parse(raw); } catch (e) { return; }
+      const next = JSON.stringify(swap(v));
+      if (next !== raw) lsSet(k, next);
+    });
   }
 
   function openTransferModal() {
@@ -6450,17 +7294,18 @@
    * an update (never on a first-ever login on a device) unless APP_CONFIG.WHATS_NEW === false. An item with `sup: true`
    * is listed only for the Supervisor (R3 FIX-CL L-8: staff cannot open Dashboard ทีม).
    */
-  // R7 (WHATS_NEW 3.6.0, owner request 2026-11-30): daily QC in link mode — the app reminds, opens the official sheet at
-  // today's cell and the person ticks the sheet by hand (R7-SPEC §11). The last item is for the Supervisor only.
+  // R8 (WHATS_NEW 3.7.0, owner requests 2026-12-03): daily notes, holidays, the doctor-visit label of the day picture, two QC
+  // points and renaming staff (the last item is for the Supervisor only).
   const WHATS_NEW = Object.freeze({
-    version: '3.6.0',
+    version: '3.7.0',
     title: 'มีอะไรใหม่',
-    subtitle: 'เวอร์ชัน 3.6.0 — QC ประจำวัน',
+    subtitle: 'เวอร์ชัน 3.7.0 — โน้ตประจำวันและแก้ชื่อพนักงาน',
     items: Object.freeze([
-      { icon: 'check-circle', title: 'เตือนทำ QC ประจำวัน', text: 'แอปเตือนคนที่ประจำ Station หรือสาย Portable ของวันนั้นให้ทำ QC เครื่อง · เตือนเฉพาะวันทำการ และเริ่มเตือนเมื่อ Supervisor บันทึกการจัดคนของวันแล้ว' },
-      { icon: 'table', title: 'เปิดชีต QC ตรงช่องของวันนี้', text: 'กด ทำ QC แล้วกด เปิดชีต QC แอปจะพาไปที่ช่องติ๊กของวันนี้ในชีตของเครื่อง · ติ๊กในชีตตามปกติ แล้วกลับมากด ติ๊กแล้ว · ผ่าน หรือ มีข้อไม่ผ่าน' },
-      { icon: 'eye', title: 'ดูว่าจุดไหนทำ QC แล้ว', text: 'หน้าวันนี้มีการ์ด QC วันนี้ บอกว่าใครทำกี่โมง · เมนู → QC ประจำวัน ดูได้ทั้งรายวันและรายเดือน' },
-      { icon: 'sliders', title: 'ตั้งค่าจุด QC และลิงก์ชีต', text: 'เมนู → QC ประจำวัน → ตั้งค่า: เลือกเครื่องของแต่ละจุด และวางลิงก์ชีต QC ของแต่ละปี · มีแถบเตือนเมื่อมีจุดที่ไม่ผ่านหรือยังไม่ได้ทำ', sup: true }
+      { icon: 'calendar', title: 'โน้ตประจำวัน', text: 'ปฏิทินการลาและหมายเหตุของวันแสดงโน้ตของแต่ละวัน เช่น "09:00 เคส VIP มา IPD" · Supervisor เป็นผู้เพิ่มและแก้ไข · โน้ตแสดงในภาพตารางเวรรายวันด้วย' },
+      { icon: 'calendar-off', title: 'วันหยุดเห็นชัดขึ้น', text: 'ปฏิทินการลา: วันหยุดมีกรอบและพื้นสีส้ม พร้อมคำว่า หยุด' },
+      { icon: 'image', title: 'ภาพตารางเวรบอกช่วงลาหาหมอ', text: 'ภาพตารางเวรรายวันแสดง ลาหาหมอตอนเช้า หรือ ลาหาหมอตอนบ่าย พร้อมเวลา แทนคำว่า ลาบางช่วง' },
+      { icon: 'check-circle', title: 'QC เพิ่ม 2 จุด', text: 'QC ประจำวัน: เพิ่ม CANCER CENTER และ Portable เครื่อง 7 (Station ER)' },
+      { icon: 'pencil', title: 'แก้ชื่อพนักงานได้', text: 'รายชื่อบุคลากร → แก้ชื่อ: แก้ชื่อที่พิมพ์ผิด หรือกด ลบ "(Trainee)" ออก เมื่อฝึกงานเสร็จ · เจ้าตัวเข้าสู่ระบบด้วยชื่อใหม่ รหัสผ่านเดิม', sup: true }
     ])
   });
   const WHATS_NEW_SEEN = 'whatsNewSeen';   // core.store.prefs key: the version whose notes were shown on this device
@@ -6684,6 +7529,11 @@
     on('leaveTargetDate', 'change', e => spawn(() => setSelectedDate(e.target.value)));
     on('groupFilterBar', 'click', e => { const b = e.target.closest && e.target.closest('.grp-btn'); if (b) setFilter(b.dataset.f); });
     on('leaveCalendarCard', 'click', onCalendarClick);
+    // R8: วันนี้ → หมายเหตุของวัน: เพิ่มโน้ต / a tap on a note (Supervisor)
+    on('stationNotes', 'click', e => {
+      const t = e.target && e.target.closest ? e.target.closest('[data-note-act]') : null;
+      if (t && !t.disabled) onNoteAction(t);
+    });
     on('leaveContainer', 'click', onLeaveRowClick);
     on('myLeaveRow', 'click', onLeaveRowClick);
     on('leaveOptions', 'click', onLeaveOptionClick);

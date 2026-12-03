@@ -2291,11 +2291,13 @@
       `<option value="work"${f.days === 'work' ? ' selected' : ''}>วันทำการ (จันทร์–ศุกร์ ไม่รวมวันหยุด)</option><option value="all"${f.days === 'all' ? ' selected' : ''}>ทุกวัน</option></select></div>` +
       `<p class="${k.fieldError}${unitEd.error ? '' : ' hidden'}" role="alert" data-qc-uf-error>${unitEd.error ? icon('alert-triangle', 'w-4 h-4 shrink-0 mt-0.5') + `<span>${esc(unitEd.error)}</span>` : ''}</p>`;
   }
-  /** fix round 1 (UX n8): the group a rule implies (station ipd → IPD, a line or station portable → Portable, er → ER). */
+  /** fix round 1 (UX n8): the group a rule implies (station ipd → IPD, a line or station portable → Portable, er → ER;
+   *  R8: station cancer → CANCER CENTER). */
   function groupOfRule(rule) {
     if (!rule) return 'other';
     if (rule.kind === 'line') return 'portable';
-    return rule.station === 'ipd' ? 'ipd' : rule.station === 'er' ? 'er' : rule.station === 'portable' ? 'portable' : 'other';
+    return rule.station === 'ipd' ? 'ipd' : rule.station === 'er' ? 'er' : rule.station === 'portable' ? 'portable' :
+      rule.station === 'cancer' ? 'cancer' : 'other';
   }
   function unitEditorActions() {
     const k = K();
@@ -3018,6 +3020,9 @@
       });
       c.on('online', () => { if (on()) { C.spawn(() => loadDomain(false)); autoSync(); } });
       c.on('logout', () => { freshDay = ''; closeSheet(); stopPoll(); clearTimers(); dropAdmin(); linkMem.clear(); });
+      // R8 fix round 1 (m6): after a rename the core has rewritten the name inside the stored drafts ('qc:<card>'): read them
+      // again; the admin data (names map) and the reminders are fetched / computed again
+      c.on('rename', () => { set.user = ''; sig.due = sig.team = sig.attn = sig.links = null; dropAdmin(); syncReminders(c); });
     },
     mount(el) {
       root = el;

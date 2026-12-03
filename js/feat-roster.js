@@ -2616,6 +2616,16 @@
       c.on('login', () => { clashSig = null; lastClashes = []; syncClashes(c); });   // the range is ensured with the first getData answer
       c.on('role', () => { memo.clear(); clashSig = null; syncClashes(c); });
       c.on('logout', () => { closeSheet(); closeViewer(); clashSig = null; lastClashes = []; });
+      // R8 fix round 1 (m6): after a rename the core has rewritten the name inside the stored drafts ('roster:<m>', 'duties:<m>'):
+      // the copies held here are dropped and read again from the store (an open edit sheet holds old names: closed)
+      c.on('rename', () => {
+        closeSheet();
+        Object.keys(drafts.roster).forEach(k => delete drafts.roster[k]);
+        Object.keys(drafts.duties).forEach(k => delete drafts.duties[k]);
+        Object.keys(drafts.loaded).forEach(k => delete drafts.loaded[k]);
+        exportMemo.clear();
+        memo.clear();
+      });
     },
     mount(el) {
       root = el;

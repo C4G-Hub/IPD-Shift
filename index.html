@@ -21,7 +21,7 @@
    BOOT_BUILD = sw.js VERSION = the ?v= of the stylesheet and the scripts = js/api.js CLIENT_VERSION (tests/sw.test.js). */
 (function () {
   'use strict';
-  var BOOT_BUILD = '3.6.0';
+  var BOOT_BUILD = '3.7.0';
   /* a class of this release's stylesheet that v2.2's did not have (any background colour counts: a theme tweak is fine;
      removing the class from every page/script would make every start look stale — tests/e2e-upgrade.test.js U9) */
   var CSS_MARK = 'bg-brand-600';
@@ -149,7 +149,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Mitr:wght@500;600&family=Sarabun:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
 <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Mitr:wght@500;600&family=Sarabun:wght@400;500;600;700&display=swap"></noscript>
-<link rel="stylesheet" href="css/tailwind.css?v=3.6.0">
+<link rel="stylesheet" href="css/tailwind.css?v=3.7.0">
 <style>
 *{-webkit-tap-highlight-color:transparent;}
 /* no double-tap zoom delay, but pinch zoom stays available (accessibility) */
@@ -651,6 +651,9 @@ summary::-webkit-details-marker{display:none;}
           <span class="inline-flex items-center justify-center w-9 h-9 shrink-0 rounded-full bg-sun-100 text-amber-800"><i data-ic="pencil" class="w-5 h-5"></i></span>
           <h2 class="flex-1 min-w-0 font-display text-base font-medium leading-7 text-ink-900"><label for="dailyRemark">หมายเหตุของวัน</label></h2>
         </div>
+        <!-- R8 (R8-SPEC §4): the selected date's daily notes above the remark (read-only for staff; the Supervisor adds,
+             edits and deletes them) — js/app.js renderStationNotes; hidden without the server's 'notes' -->
+        <div id="stationNotes" class="hidden" data-station-notes></div>
         <textarea id="dailyRemark" rows="3" maxlength="2000" placeholder="ไม่มีหมายเหตุสำหรับวันนี้..." class="w-full min-h-[88px] px-3.5 py-2 rounded-2xl border-2 border-ink-200 bg-white text-sm leading-6 text-ink-900 placeholder-slate-400 focus:outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-200"></textarea>
         <p id="remarkView" class="hidden whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm leading-6 rounded-2xl border-2 px-3.5 py-2.5"></p>
       </div>
@@ -700,6 +703,8 @@ summary::-webkit-details-marker{display:none;}
         <div id="calMarkLegend" class="hidden flex flex-wrap items-center gap-x-3 gap-y-1 text-xs leading-4 text-slate-500">
           <span class="inline-flex items-center gap-1.5"><span class="block w-2 h-2 rounded-full bg-accent-800" aria-hidden="true" data-mark="partial"></span>มีลาบางช่วง (ยังทำงาน)</span>
           <span class="inline-flex items-center gap-1.5"><span class="block w-2 h-2 rotate-45 rounded-[1px] bg-amber-800" aria-hidden="true" data-mark="pending"></span>มีคำขอรออนุมัติ</span>
+          <!-- R8: daily notes (shown when the server has 'notes') -->
+          <span id="calNoteLegend" class="hidden inline-flex items-center gap-1.5" data-cal-note-legend><span class="block w-2 h-2 rounded-[2px] bg-lilac-700" aria-hidden="true" data-mark="note"></span>มีโน้ตประจำวัน</span>
         </div>
         <p id="calMonthTotal" class="text-[0.8125rem] leading-5 font-medium text-slate-600"></p>
         <div id="calDayDetail" class="rounded-2xl bg-cream-50 border-2 border-cream-100 px-3.5 py-3 space-y-2 text-sm leading-6 text-slate-700"></div>
@@ -927,6 +932,8 @@ summary::-webkit-details-marker{display:none;}
 
         <div id="resultRemarkContainer" style="margin-top:12px; padding:12px 14px; border-radius:18px; background:#FFF9E5; border:1.5px solid #FFE38F; display:none;">
           <h4 style="margin:0 0 6px 0; font-family:'Mitr','Sarabun','Noto Sans Thai','Leelawadee UI','Thonburi',sans-serif; font-size:14px; font-weight:500; line-height:22px; color:#1A2C63;">หมายเหตุ</h4>
+          <!-- R8: the day's notes ("09:00 เคส VIP มา IPD"; untimed ones without a time) above the remark text -->
+          <div id="resultNotes" style="display:none;"></div>
           <p id="resultRemarkText" style="margin:0; font-size:14px; font-weight:500; line-height:23px; color:#1A2C63; white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word;"></p>
         </div>
       </div>
@@ -1015,24 +1022,24 @@ summary::-webkit-details-marker{display:none;}
 <button type="button" id="updateBanner" class="hidden fixed left-1/2 -translate-x-1/2 top-32 z-[65] bg-brand-600 active:bg-brand-700 border-b-4 border-brand-800 text-white font-display text-sm font-medium px-5 py-2.5 rounded-full shadow-lg shadow-brand-900/20 whitespace-nowrap">🔄 มีเวอร์ชันใหม่ — แตะเพื่อโหลดใหม่</button>
 
 <script src="config.js"></script>
-<script src="js/utils.js?v=3.6.0"></script>
-<script src="js/api.js?v=3.6.0"></script>
-<script src="js/ui-kit.js?v=3.6.0"></script>
-<script src="js/xlsx-lite.js?v=3.6.0"></script>
-<script src="js/plan-engine.js?v=3.6.0"></script>
-<script src="js/training-engine.js?v=3.6.0"></script>
-<script src="js/qc-engine.js?v=3.6.0"></script>
-<script src="js/app.js?v=3.6.0"></script>
-<script src="js/plan-data.js?v=3.6.0"></script>
-<script src="js/feat-profile.js?v=3.6.0"></script>
-<script src="js/feat-approval.js?v=3.6.0"></script>
-<script src="js/feat-roster.js?v=3.6.0"></script>
-<script src="js/feat-plan-settings.js?v=3.6.0"></script>
-<script src="js/feat-backup.js?v=3.6.0"></script>
-<script src="js/feat-dashboard.js?v=3.6.0"></script>
-<script src="js/feat-problems.js?v=3.6.0"></script>
-<script src="js/feat-chat.js?v=3.6.0"></script>
-<script src="js/feat-training.js?v=3.6.0"></script>
-<script src="js/feat-qc.js?v=3.6.0"></script>
+<script src="js/utils.js?v=3.7.0"></script>
+<script src="js/api.js?v=3.7.0"></script>
+<script src="js/ui-kit.js?v=3.7.0"></script>
+<script src="js/xlsx-lite.js?v=3.7.0"></script>
+<script src="js/plan-engine.js?v=3.7.0"></script>
+<script src="js/training-engine.js?v=3.7.0"></script>
+<script src="js/qc-engine.js?v=3.7.0"></script>
+<script src="js/app.js?v=3.7.0"></script>
+<script src="js/plan-data.js?v=3.7.0"></script>
+<script src="js/feat-profile.js?v=3.7.0"></script>
+<script src="js/feat-approval.js?v=3.7.0"></script>
+<script src="js/feat-roster.js?v=3.7.0"></script>
+<script src="js/feat-plan-settings.js?v=3.7.0"></script>
+<script src="js/feat-backup.js?v=3.7.0"></script>
+<script src="js/feat-dashboard.js?v=3.7.0"></script>
+<script src="js/feat-problems.js?v=3.7.0"></script>
+<script src="js/feat-chat.js?v=3.7.0"></script>
+<script src="js/feat-training.js?v=3.7.0"></script>
+<script src="js/feat-qc.js?v=3.7.0"></script>
 </body>
 </html>
